@@ -572,11 +572,11 @@ void WebSocket::LeaveRoomChannel()
 	m_bChannelJoinPending = false;
 }
 
-bool WebSocket::HandleInboundFrame(const nlohmann::json& jsonFrame, nlohmann::json* jsonEngineMessage)
+WebSocket::EInboundFrame WebSocket::HandleInboundFrame(const nlohmann::json& jsonFrame, nlohmann::json* jsonEngineMessage)
 {
 	if (jsonEngineMessage == nullptr || !jsonFrame.is_array() || jsonFrame.size() < 5)
 	{
-		return false;
+		return EInboundFrame::MALFORMED;
 	}
 
 	std::string strTopic = jsonFrame[2].is_string() ? jsonFrame[2].get<std::string>() : std::string();
@@ -595,7 +595,7 @@ bool WebSocket::HandleInboundFrame(const nlohmann::json& jsonFrame, nlohmann::js
 		{
 			// heartbeat ack -- the transport is alive.
 			m_lastPong = currTime;
-			return false;
+			return EInboundFrame::CONSUMED;
 		}
 
 		if (!strRef.empty() && strRef == m_strChannelJoinRef)
@@ -623,7 +623,7 @@ bool WebSocket::HandleInboundFrame(const nlohmann::json& jsonFrame, nlohmann::js
 				m_bChannelJoinPending = false;
 				NetworkLog(ELogVerbosity::LOG_RELEASE, "[NGMP] Realtime channel %s refused: %s", strTopic.c_str(), strReason.c_str());
 			}
-			return false;
+			return EInboundFrame::CONSUMED;
 		}
 
 		if (strStatus != "ok")
@@ -632,7 +632,7 @@ bool WebSocket::HandleInboundFrame(const nlohmann::json& jsonFrame, nlohmann::js
 			// raced a channel we had just left.
 			NetworkLog(ELogVerbosity::LOG_RELEASE, "[NGMP] Realtime push on %s refused: %s", strTopic.c_str(), strStatus.c_str());
 		}
-		return false;
+		return EInboundFrame::CONSUMED;
 	}
 
 	if (strEvent == "broadcast")
@@ -640,9 +640,9 @@ bool WebSocket::HandleInboundFrame(const nlohmann::json& jsonFrame, nlohmann::js
 		if (jsonPayload.is_object() && jsonPayload.contains("payload") && jsonPayload["payload"].is_object())
 		{
 			*jsonEngineMessage = jsonPayload["payload"];
-			return jsonEngineMessage->contains("msg_id");
+			return jsonEngineMessage->contains("msg_id") ? EInboundFrame::MESSAGE : EInboundFrame::CONSUMED;
 		}
-		return false;
+		return EInboundFrame::MALFORMED;
 	}
 
 	if (strEvent == "phx_close")
@@ -656,7 +656,7 @@ bool WebSocket::HandleInboundFrame(const nlohmann::json& jsonFrame, nlohmann::js
 			m_bChannelJoinPending = true;
 			m_lastChannelJoinTry = -1;
 		}
-		return false;
+		return EInboundFrame::CONSUMED;
 	}
 
 	if (strEvent == "phx_error")
@@ -665,7 +665,7 @@ bool WebSocket::HandleInboundFrame(const nlohmann::json& jsonFrame, nlohmann::js
 		m_bChannelJoinPending = !m_strRoomChannel.empty();
 		m_lastChannelJoinTry = -1;
 		NetworkLog(ELogVerbosity::LOG_RELEASE, "[NGMP] Realtime channel %s errored", strTopic.c_str());
-		return false;
+		return EInboundFrame::CONSUMED;
 	}
 
 	if (strEvent == "system")
@@ -673,10 +673,13 @@ bool WebSocket::HandleInboundFrame(const nlohmann::json& jsonFrame, nlohmann::js
 		std::string strMessage = jsonPayload.contains("message") && jsonPayload["message"].is_string()
 			? jsonPayload["message"].get<std::string>() : std::string();
 		NetworkLog(ELogVerbosity::LOG_RELEASE, "[NGMP] Realtime system notice: %s", strMessage.c_str());
-		return false;
+		return EInboundFrame::CONSUMED;
 	}
 
-	return false;
+	// A Realtime event this client has no case for (a presence diff, say). It is not
+	// damage and it is not ours to act on, but silence here would hide a server change.
+	NetworkLog(ELogVerbosity::LOG_DEBUG, "[NGMP] Ignoring realtime event '%s' on %s", strEvent.c_str(), strTopic.c_str());
+	return EInboundFrame::CONSUMED;
 }
 
 void WebSocket::QueueLocalEcho(const nlohmann::json& jsonIncomingShaped)
@@ -1199,6 +1202,7 @@ void WebSocket::Tick()
 						// process it
 						nlohmann::json jsonObject;
 						bool bDeserializedOK = JSONDeserialize(m_vecWSPartialBuffer.data(), &jsonObject);
+						bool bSettledControlFrame = false;
 
 						// clear buffer and resize
 						m_vecWSPartialBuffer.clear();
@@ -1209,18 +1213,28 @@ void WebSocket::Tick()
 							// GeneralsX @feature Android port 01/01/2027 what arrived is a
 							// Phoenix frame -- [join_ref, ref, topic, event, payload] -- and
 							// the engine's own message is the payload of the channel
-							// broadcast inside it. Control frames (the join result, the
-							// heartbeat ack, channel close) are settled in HandleInboundFrame
-							// and hand nothing back, so the switch below only ever sees
-							// messages it knows.
+							// broadcast inside it.
+							//
+							// GeneralsX @bugfix Android port 01/01/2027 A heartbeat ack is one
+							// of those frames too: HandleInboundFrame settles it and hands
+							// nothing back. That used to land in the same "Malformed
+							// WebSocketMessage" as a genuinely broken receive -- once a second,
+							// on every client -- and a log that repeats a false alarm every tick
+							// is the one thing a reader cannot scan for the real one. Only a
+							// frame that is not a frame at all is reported now.
 							if (jsonObject.is_array())
 							{
 								nlohmann::json jsonEngineMessage;
-								bDeserializedOK = HandleInboundFrame(jsonObject, &jsonEngineMessage);
+								const EInboundFrame eFrame = HandleInboundFrame(jsonObject, &jsonEngineMessage);
 
-								if (bDeserializedOK)
+								if (eFrame == EInboundFrame::MESSAGE)
 								{
 									jsonObject = jsonEngineMessage;
+								}
+								else
+								{
+									bDeserializedOK = false;
+									bSettledControlFrame = (eFrame == EInboundFrame::CONSUMED);
 								}
 							}
 							else
@@ -1758,7 +1772,7 @@ void WebSocket::Tick()
 								}
 							}
 						}
-						else
+						else if (!bSettledControlFrame)
 						{
 							NetworkLog(ELogVerbosity::LOG_RELEASE, "Malformed WebSocketMessage");
 						}

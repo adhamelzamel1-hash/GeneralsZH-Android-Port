@@ -1005,6 +1005,61 @@ bool NGMP_OnlineServices_LobbyInterface::IsHost()
 }
 
 
+// GeneralsX @feature Android port 01/01/2027 Nothing opened the first P2P connection once
+// GeneralsOnline went away. The service used to pick one side of every pair and tell it to
+// start signalling; with no service both sides waited for the other, the mesh stayed empty,
+// and pressing start answered "The following players are still connecting". This is the
+// missing nudge, using the rule the reconnect path already follows (NetworkMesh.cpp,
+// disconnect handler): the higher user id reaches out, so exactly one side speaks per pair.
+// It repeats on a slow clock while a peer is missing rather than firing once, because a
+// broadcast sent while the other side is still joining its channel is simply not heard.
+void NGMP_OnlineServices_LobbyInterface::KickMeshSignallingForMissingPeers()
+{
+	if (m_pLobbyMesh == nullptr || !IsInLobby())
+	{
+		return;
+	}
+
+	const int64_t nNow = gxNowMS();
+	if (nNow < m_timeNextMeshKickMS)
+	{
+		return;
+	}
+	m_timeNextMeshKickMS = nNow + 4000;
+
+	NGMP_OnlineServices_AuthInterface* pAuthInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_AuthInterface>();
+	std::shared_ptr<WebSocket> pWS = NGMP_OnlineServicesManager::GetWebSocket();
+	if (pAuthInterface == nullptr || pWS == nullptr)
+	{
+		return;
+	}
+
+	const int64_t myUserID = pAuthInterface->GetUserID();
+
+	for (const LobbyMemberEntry& member : m_CurrentLobby.members)
+	{
+		if (!member.IsHuman() || member.user_id == myUserID)
+		{
+			continue;
+		}
+
+		// A connection that exists, even one still negotiating, is one already asked about.
+		if (m_pLobbyMesh->GetConnectionForUser(member.user_id) != nullptr)
+		{
+			continue;
+		}
+
+		if (myUserID < member.user_id)
+		{
+			continue;
+		}
+
+		NetworkLog(ELogVerbosity::LOG_RELEASE, "[NGMP] No mesh connection to user %lld yet, asking them to start signalling", member.user_id);
+		pWS->SendData_RequestSignalling(member.user_id);
+	}
+}
+
+
 void NGMP_OnlineServices_LobbyInterface::Tick()
 {
 	// cheats
@@ -1054,6 +1109,7 @@ void NGMP_OnlineServices_LobbyInterface::Tick()
 	{
 		m_pLobbyMesh->Flush();
 		m_pLobbyMesh->Tick();
+		KickMeshSignallingForMissingPeers();
 	}
 
 	if (m_bCannotConnectToLobbyPending)

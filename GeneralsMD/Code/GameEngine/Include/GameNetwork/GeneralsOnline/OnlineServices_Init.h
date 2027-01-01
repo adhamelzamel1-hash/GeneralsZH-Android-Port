@@ -211,13 +211,14 @@ public:
 	// GeneralsX @feature Android port 01/01/2027 Framing helpers for the Phoenix
 	// transport Supabase Realtime speaks. BuildBroadcastFrame wraps one of the
 	// engine's own JSON messages in the channel push frame; HandleInboundFrame
-	// takes a parsed inbound frame and, when it carries a game message, hands it
-	// back through jsonEngineMessage and returns true. Control frames -- the
-	// channel join result, the heartbeat ack, close and error -- are dealt with
-	// here and return false, so the message switch in Tick only ever sees
-	// messages it knows.
+	// sorts a parsed inbound frame three ways: a game message it hands back, a
+	// control frame it has already settled (the channel join result, the heartbeat
+	// ack, close and error), or something that is not a frame at all. Only the
+	// last is an error -- a heartbeat ack arrives once a second and is normal, so
+	// reporting it as malformed buried the real ones.
+	enum class EInboundFrame { MESSAGE, CONSUMED, MALFORMED };
 	bool BuildBroadcastFrame(const char* szEngineMessage, std::string* strFrame);
-	bool HandleInboundFrame(const nlohmann::json& jsonFrame, nlohmann::json* jsonEngineMessage);
+	EInboundFrame HandleInboundFrame(const nlohmann::json& jsonFrame, nlohmann::json* jsonEngineMessage);
 
 	// GeneralsX @feature Android port 01/01/2027 Puts one already-framed Phoenix
 	// array on the wire (or queues the engine message behind it while offline).

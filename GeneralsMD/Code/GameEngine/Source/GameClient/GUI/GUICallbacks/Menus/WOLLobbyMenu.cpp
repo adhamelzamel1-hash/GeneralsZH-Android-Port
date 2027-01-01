@@ -2576,7 +2576,21 @@ WindowMsgHandledType WOLLobbyMenuSystem( GameWindow *window, UnsignedInt msg,
 							// messages are left for the case they were actually written for.
 							if (Lobby.exe_crc != TheGlobalData->m_exeCRC || Lobby.ini_crc != TheGlobalData->m_iniCRC)
 							{
-								if (Lobby.exe_crc != TheGlobalData->m_exeCRC)
+								// GeneralsX @bugfix Android port 01/01/2027 A host that reported no
+								// checksum at all is not a PC client -- it is a room left behind by
+								// something that wrote the row without playing (a test, a REST
+								// probe). Telling the player it is a cross-play room sends them
+								// chasing a switch that is off on purpose; the generic mismatch
+								// line is the true one, and it is the text this branch already
+								// uses further down.
+								if (Lobby.exe_crc == 0 || Lobby.ini_crc == 0)
+								{
+									fprintf(stderr, "DEBUG-JOIN: lobby %lld reported no checksums, refusing as unknown rather than a PC host\n", (long long)Lobby.lobbyID);
+									fflush(stderr);
+									GSMessageBoxOk(TheGameText->fetch("GUI:JoinFailedDefault"),
+										TheGameText->fetch("GUI:JoinFailedCRCMismatch"));
+								}
+								else if (Lobby.exe_crc != TheGlobalData->m_exeCRC)
 								{
 									GSMessageBoxOk(TheGameText->fetch("GUI:JoinFailedDefault"),
 										TheGameText->fetch("GX:JoinPcHost"));

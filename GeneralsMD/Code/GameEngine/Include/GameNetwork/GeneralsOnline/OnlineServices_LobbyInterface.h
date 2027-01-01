@@ -460,6 +460,11 @@ public:
 
 	NetworkMesh* GetNetworkMeshForLobby() { return m_pLobbyMesh; }
 
+	// GeneralsX @feature Android port 01/01/2027 Asks the lobby members this mesh has no
+	// connection to, and that we outrank by user id, to start signalling. Called from Tick.
+	void KickMeshSignallingForMissingPeers();
+	int64_t m_timeNextMeshKickMS = 0;
+
 	void JoinLobby(LobbyEntry lobby, std::string strPassword);
 
 	void LeaveCurrentLobby();
