@@ -397,7 +397,9 @@ static std::vector<std::vector<std::string>> GetLoadedModulesForProbe()
 // ===========================================================================
 // Phoenix framing for the Supabase Realtime transport, which replaces the
 // GeneralsOnline WebSocket protocol. A lobby's traffic is one private channel
-// named "room:<uuid>"; joining it is the step the database's row level security
+// named "room:<uuid>" to the database and "realtime:room:<uuid>" on the wire
+// (see GX_REALTIME_TOPIC_PREFIX for why both spellings are correct); joining it
+// is the step the database's row level security
 // evaluates, so a player who is not a member of the room is refused there rather
 // than filtered after the fact. Every frame is a JSON array
 // [join_ref, ref, topic, event, payload] -- the shape vsn=2.0.0 selects, checked

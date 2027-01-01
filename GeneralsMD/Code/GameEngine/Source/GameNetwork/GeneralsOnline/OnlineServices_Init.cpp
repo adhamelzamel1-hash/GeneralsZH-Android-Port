@@ -303,7 +303,12 @@ std::string NGMP_OnlineServicesManager::GetAPIEndpoint(const char* szEndpoint)
 // Android launcher can point the engine at a different project (a staging one,
 // or the developer's own) without a rebuild; see SetSupabaseProject.
 const char* const NGMP_OnlineServicesManager::GX_REALTIME_EVENT = "gx";
-const char* const NGMP_OnlineServicesManager::GX_REALTIME_TOPIC_PREFIX = "room:";
+// GeneralsX @bugfix Android port 01/01/2027 The wire topic carries realtime:'s own namespace in
+// front of the channel name: joining "room:<uuid>" is refused with "unmatched topic", and the
+// server strips that prefix back off before the database's membership policy runs, which is why
+// the policy is written against "room:<uuid>". Measured against the live project with a raw
+// Phoenix socket: prefixed join answers ok for a member and Unauthorized for a stranger.
+const char* const NGMP_OnlineServicesManager::GX_REALTIME_TOPIC_PREFIX = "realtime:room:";
 
 static std::string g_strSupabaseURL = "https://soemoiptdamhcibvcxsf.supabase.co";
 static std::string g_strSupabaseAnonKey = "sb_publishable_fClLS55n38AscsSok0daKA_tyS1Nrms";
