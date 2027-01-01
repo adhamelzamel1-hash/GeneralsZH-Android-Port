@@ -1008,11 +1008,21 @@ bool NGMP_OnlineServices_LobbyInterface::IsHost()
 // GeneralsX @feature Android port 01/01/2027 Nothing opened the first P2P connection once
 // GeneralsOnline went away. The service used to pick one side of every pair and tell it to
 // start signalling; with no service both sides waited for the other, the mesh stayed empty,
-// and pressing start answered "The following players are still connecting". This is the
-// missing nudge, using the rule the reconnect path already follows (NetworkMesh.cpp,
-// disconnect handler): the higher user id reaches out, so exactly one side speaks per pair.
-// It repeats on a slow clock while a peer is missing rather than firing once, because a
-// broadcast sent while the other side is still joining its channel is simply not heard.
+// and pressing start answered "The following players are still connecting".
+// GeneralsX @bugfix Android port 01/01/2027 First cut of this nudge only made the higher user id
+// broadcast a request, copying the reconnect rule in NetworkMesh.cpp. Measured on two devices
+// that got signalling flowing but no connection: the asked-for side connected, and the asking
+// side died with GameNetworkingSockets problem 5003 "App didn't accept or close incoming
+// connection in time". The reason is in OnSteamNetConnectionStatusChanged - it finds which
+// lobby player a handle belongs to by scanning m_mapConnections for a matching handle, and this
+// code never adds an entry except in StartConnectionSignalling (NetworkMesh.cpp line 1093). A
+// purely inbound connection therefore has no entry, the lookup answers -1, every guard in the
+// Connecting branch is skipped, AcceptConnection is never called, and the request times out.
+// So a peer has to be the initiator of its own attempt too. Both sides calling
+// StartConnectionSignalling for each other is what k_ESteamNetworkingConfig_SymmetricConnect
+// exists for: GameNetworkingSockets merges the two attempts into one connection, and by then
+// each side has an entry for the handle it is being asked about. Opening one here also records
+// the peer, so the missing-connection test above goes false and the nudge stops on its own.
 void NGMP_OnlineServices_LobbyInterface::KickMeshSignallingForMissingPeers()
 {
 	if (m_pLobbyMesh == nullptr || !IsInLobby())
@@ -1028,8 +1038,7 @@ void NGMP_OnlineServices_LobbyInterface::KickMeshSignallingForMissingPeers()
 	m_timeNextMeshKickMS = nNow + 4000;
 
 	NGMP_OnlineServices_AuthInterface* pAuthInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_AuthInterface>();
-	std::shared_ptr<WebSocket> pWS = NGMP_OnlineServicesManager::GetWebSocket();
-	if (pAuthInterface == nullptr || pWS == nullptr)
+	if (pAuthInterface == nullptr)
 	{
 		return;
 	}
@@ -1049,13 +1058,8 @@ void NGMP_OnlineServices_LobbyInterface::KickMeshSignallingForMissingPeers()
 			continue;
 		}
 
-		if (myUserID < member.user_id)
-		{
-			continue;
-		}
-
-		NetworkLog(ELogVerbosity::LOG_RELEASE, "[NGMP] No mesh connection to user %lld yet, asking them to start signalling", member.user_id);
-		pWS->SendData_RequestSignalling(member.user_id);
+		NetworkLog(ELogVerbosity::LOG_RELEASE, "[NGMP] No mesh connection to user %lld yet, opening one from this side", member.user_id);
+		m_pLobbyMesh->StartConnectionSignalling(member.user_id, 0);
 	}
 }
 

@@ -460,8 +460,9 @@ public:
 
 	NetworkMesh* GetNetworkMeshForLobby() { return m_pLobbyMesh; }
 
-	// GeneralsX @feature Android port 01/01/2027 Asks the lobby members this mesh has no
-	// connection to, and that we outrank by user id, to start signalling. Called from Tick.
+	// GeneralsX @feature Android port 01/01/2027 Opens a P2P connection from this side to every
+	// lobby member the mesh has none for. Called from Tick. See the definition for why both
+	// sides of a pair have to be the one initiating.
 	void KickMeshSignallingForMissingPeers();
 	int64_t m_timeNextMeshKickMS = 0;
 
