@@ -348,25 +348,18 @@ bool NGMP_OnlineServices_SocialInterface::IsUserPendingRequest(int64_t target_us
     return m_mapPendingRequests.contains(target_user_id);
 }
 
+// GeneralsX @refactor Android port 01/01/2027 The service used to send this player's friend and
+// lobby activity over the WebSocket only while the overlay was up, which is what the two
+// subscribe calls below did. A channel carries what is broadcast on it and Supabase pushes social
+// events nobody here subscribes to, so the only meaning left in these two functions is the flag:
+// while the overlay is open, incoming friend requests are not repeated as chat messages.
 void NGMP_OnlineServices_SocialInterface::RegisterForRealtimeServiceUpdates()
 {
-	std::shared_ptr<WebSocket> pWS = NGMP_OnlineServicesManager::GetWebSocket();
-	if (pWS != nullptr)
-	{
-		pWS->SendData_SubscribeRealtimeUpdates();
-	}
-
 	m_bOverlayActive = true;
 }
 
 void NGMP_OnlineServices_SocialInterface::DeregisterForRealtimeServiceUpdates()
 {
-	std::shared_ptr<WebSocket> pWS = NGMP_OnlineServicesManager::GetWebSocket();
-	if (pWS != nullptr)
-	{
-		pWS->SendData_UnsubscribeRealtimeUpdates();
-	}
-
 	m_bOverlayActive = false;
 }
 

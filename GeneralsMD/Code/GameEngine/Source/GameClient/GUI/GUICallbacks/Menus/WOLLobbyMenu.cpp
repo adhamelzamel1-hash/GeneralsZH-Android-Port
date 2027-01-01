@@ -237,10 +237,14 @@ Bool handleLobbySlashCommands(UnicodeString uText)
 		}
 		else
 		{
-			std::shared_ptr<WebSocket>  pWS = NGMP_OnlineServicesManager::GetWebSocket();
-			if (pWS != nullptr)
+			// GeneralsX @refactor Android port 01/01/2027 The name is a profile column,
+			// so this is a database write rather than a message to the service. It is
+			// silent on success, as before: the room sees the new name on its next
+			// roster read.
+			NGMP_OnlineServices_AuthInterface* pAuthInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_AuthInterface>();
+			if (pAuthInterface != nullptr)
 			{
-				pWS->SendData_ChangeName(newName);
+				pAuthInterface->SetDisplayName(newName);
 			}
 		}
 		
@@ -1485,9 +1489,12 @@ void WOLLobbyMenuInit( WindowLayout *layout, void *userData )
 #if defined(GENERALS_ONLINE)
 // upon entry, retrieve room list
 
+	// GeneralsX @refactor Android port 01/01/2027 Entry used to fetch the service's
+	// group rooms and join the first of them, and the refresh below ran from that
+	// join's callback. There are no group rooms in this backend, so GetRoomList answers
+	// with an empty list and the same refresh happens in its callback: the game list and
+	// the player list are what this menu shows, and neither needed a room to be built.
 	NGMP_OnlineServices_RoomsInterface* pRoomsInterfaceOuter = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_RoomsInterface>();
-	fprintf(stderr, "DEBUG-JOIN: WOLLobbyMenuInit pRoomsInterfaceOuter=%p, calling GetRoomList\n", (void*)pRoomsInterfaceOuter);
-	fflush(stderr);
 	if (pRoomsInterfaceOuter != nullptr)
 	{
 		const UnsignedInt opening = s_lobbyOpening;
@@ -1495,69 +1502,16 @@ void WOLLobbyMenuInit( WindowLayout *layout, void *userData )
 			{
 				if (!s_lobbyOpen || opening != s_lobbyOpening)
 				{
-					fprintf(stderr, "DEBUG-JOIN: room list arrived after the lobby closed; ignored\n");
-					fflush(stderr);
 					return;
 				}
-				fprintf(stderr, "DEBUG-JOIN: GetRoomList complete, calling JoinRoom(0)\n");
-				fflush(stderr);
-				// attempt to join the first room
-				pRoomsInterfaceOuter->JoinRoom(0, []()
-					{
-						fprintf(stderr, "DEBUG-JOIN: JoinRoom onStart\n");
-						fflush(stderr);
-						//GadgetListBoxAddEntryText(listboxLobbyChat, UnicodeString(L"Attempting to join room"), GameMakeColor(255, 194, 15, 255), -1, -1);
-					},
-					[]()
-					{
-						fprintf(stderr, "DEBUG-JOIN: JoinRoom onComplete entry\n");
-						fflush(stderr);
-						GadgetListBoxReset(listboxLobbyChat);
 
-						NGMP_OnlineServices_RoomsInterface* pRoomsInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_RoomsInterface>();
-						if (pRoomsInterface != nullptr)
-						{
-							fprintf(stderr, "DEBUG-JOIN: GetGroupRooms().size()=%zu\n", pRoomsInterface->GetGroupRooms().size());
-							fflush(stderr);
-							// TODO_NGMP: What can we do if empty? kick them out back to the front end?
-							if (!pRoomsInterface->GetGroupRooms().empty())
-							{
-								UnicodeString msg;
-								msg.format(TheGameText->fetch("GUI:LobbyJoined"), pRoomsInterface->GetGroupRooms().at(0).GetRoomDisplayName().str());
-								GadgetListBoxAddEntryText(listboxLobbyChat, msg, GameSpyColor[GSCOLOR_DEFAULT], -1, -1);
+				GadgetListBoxReset(listboxLobbyChat);
 
-								// process flag related info messages
-								ERoomFlags flags = pRoomsInterface->GetGroupRooms().at(0).GetRoomFlags();
-								if (flags == ERoomFlags::ROOM_FLAGS_SHOW_ALL_MATCHES)
-								{
-									//GadgetListBoxAddEntryText(listboxLobbyChat, UnicodeString(L"\t INFO: This is a special room where the lobby list shows lobbies from ALL rooms, not just the current room, to make it easier to find a match without room hopping."), GameMakeColor(255, 194, 15, 255), -1, -1);
-									//GadgetListBoxAddEntryText(listboxLobbyChat, UnicodeString(L"\t INFO: Lobbies created here will only show in here. The members list & chat will also only show players in this room."), GameMakeColor(255, 194, 15, 255), -1, -1);
-								}
-							}
-							else
-							{
-								GadgetListBoxAddEntryText(listboxLobbyChat, TheGameText->fetch("GX:NoRooms"), GameMakeColor(255, 0, 0, 255), -1, -1);
-							}
-						}
-
-						fprintf(stderr, "DEBUG-JOIN: calling refreshPlayerList(TRUE)\n");
-						fflush(stderr);
-						// refresh on join
-						refreshPlayerList(TRUE);
-						fprintf(stderr, "DEBUG-JOIN: refreshPlayerList returned, calling refreshGameList(TRUE)\n");
-						fflush(stderr);
-
-						refreshGameList(TRUE);
-						fprintf(stderr, "DEBUG-JOIN: refreshGameList returned, calling RefreshGameListBoxes()\n");
-						fflush(stderr);
-						RefreshGameListBoxes();
-						fprintf(stderr, "DEBUG-JOIN: RefreshGameListBoxes returned, calling PopulateLobbyFilterComboBox\n");
-						fflush(stderr);
-
-						PopulateLobbyFilterComboBox(comboLobbyGroupRooms);
-						fprintf(stderr, "DEBUG-JOIN: JoinRoom onComplete exit\n");
-						fflush(stderr);
-					});
+				// refresh on entry
+				refreshPlayerList(TRUE);
+				refreshGameList(TRUE);
+				RefreshGameListBoxes();
+				PopulateLobbyFilterComboBox(comboLobbyGroupRooms);
 			});
 	}
 
@@ -1631,6 +1585,17 @@ void WOLLobbyMenuShutdown( WindowLayout *layout, void *userData )
 		pLobbyInterface->DeregisterForChatCallback();
 		pLobbyInterface->DeregisterForRosterNeedsRefreshCallback();
 		pLobbyInterface->DeregisterForSearchForLobbiesCallback();
+	}
+
+	NGMP_OnlineServices_RoomsInterface* pRoomsInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_RoomsInterface>();
+	if (pRoomsInterface != nullptr)
+	{
+		// GeneralsX @bugfix Android port 01/01/2027 These two were registered on entry
+		// and never removed, so they outlived the windows they write into -- quiet while
+		// only the old service's group-room traffic could fire them, and not quiet now
+		// that lobby chat and the lobby roster are delivered through the same boxes.
+		pRoomsInterface->DeregisterForChatCallback();
+		pRoomsInterface->DeregisterForRosterNeedsRefreshCallback();
 	}
 
 	CustomMatchPreferences pref;
@@ -1806,16 +1771,10 @@ void ExitState()
 		return;
 	}
 
-	// Leave any group room, then pop off the screen
+	// GeneralsX @refactor Android port 01/01/2027 This used to leave the group room.
+	// There is none; a lobby is left by NGMP_OnlineServices_LobbyInterface, which owns
+	// the room and its realtime channel, and backing out here goes through that.
 	auto pOnlineServicesManager = NGMP_OnlineServicesManager::GetInstance();
-	if (pOnlineServicesManager != nullptr)
-	{
-		NGMP_OnlineServices_RoomsInterface* pRoomsInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_RoomsInterface>();
-		if (pRoomsInterface != nullptr)
-		{
-			pRoomsInterface->LeaveRoom();
-		}
-	}
 
 	SetLobbyAttemptHostJoin(TRUE); // pretend, since we don't want to queue up another action
 	buttonPushed = true;
@@ -3186,10 +3145,14 @@ WindowMsgHandledType WOLLobbyMenuSystem( GameWindow *window, UnsignedInt msg,
 						{
 							break;
 						}
-						std::shared_ptr<WebSocket>  pWS = NGMP_OnlineServicesManager::GetWebSocket();
-						if (pWS != nullptr)
+						// GeneralsX @refactor Android port 01/01/2027 Same route as the
+						// button: the only chat this backend carries is a lobby's, so a
+						// line typed before joining one is dropped where the old
+						// service would have put it in a group room.
+						NGMP_OnlineServices_RoomsInterface* pRoomsInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_RoomsInterface>();
+						if (pRoomsInterface != nullptr)
 						{
-							pWS->SendData_RoomChatMessage(txtInput, false);
+							pRoomsInterface->SendChatMessageToCurrentRoom(txtInput, false);
 						}
 						// TODO_NGMP: Support private message again
 						//TheGameSpyInfo->sendChat( txtInput, false, listboxLobbyPlayers );

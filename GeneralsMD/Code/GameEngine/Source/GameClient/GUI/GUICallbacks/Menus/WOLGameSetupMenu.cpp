@@ -3772,13 +3772,13 @@ Bool handleGameSetupSlashCommands(UnicodeString uText)
 				}
 				else
 				{
-					std::shared_ptr<WebSocket>  pWS = NGMP_OnlineServicesManager::GetWebSocket();
-					if (pWS != nullptr)
-					{
-						pWS->SendData_ChangeLobbyPassword(newPassword);
+					// GeneralsX @refactor Android port 01/01/2027 The lock is a field of the room's
+					// settings document now, written through the lobby interface rather than pushed on
+					// the socket, and it goes out as UTF-8 -- which is what go_join_room_by_id compares
+					// the typed password against, so a non-ASCII password matches on both ends.
+					pLobbyInterface->SetLobbyPassword(to_utf8(newPassword.str()));
 
-						GadgetListBoxAddEntryText(listboxGameSetupChat, UnicodeString(L"The lobby password has been updated. You can remove the password by using /removepassword"), GameMakeColor(0, 255, 0, 255), -1, -1);
-					}
+					GadgetListBoxAddEntryText(listboxGameSetupChat, UnicodeString(L"The lobby password has been updated. You can remove the password by using /removepassword"), GameMakeColor(0, 255, 0, 255), -1, -1);
 				}
 			}
 			else
@@ -3802,13 +3802,11 @@ Bool handleGameSetupSlashCommands(UnicodeString uText)
 			{
 				if (theLobby.passworded)
 				{
-					std::shared_ptr<WebSocket>  pWS = NGMP_OnlineServicesManager::GetWebSocket();
-					if (pWS != nullptr)
-					{
-						pWS->SendData_RemoveLobbyPassword();
+					// GeneralsX @refactor Android port 01/01/2027 Same write with an empty password,
+					// which is what the lobby list reads an open room as.
+					pLobbyInterface->RemoveLobbyPassword();
 
-						GadgetListBoxAddEntryText(listboxGameSetupChat, UnicodeString(L"The lobby password has been removed. You can set a password using /setpassword <password>"), GameMakeColor(0, 255, 0, 255), -1, -1);
-					}
+					GadgetListBoxAddEntryText(listboxGameSetupChat, UnicodeString(L"The lobby password has been removed. You can set a password using /setpassword <password>"), GameMakeColor(0, 255, 0, 255), -1, -1);
 				}
 				else
 				{

@@ -43,26 +43,46 @@ enum class ELobbyType
 	QuickMatch = 1
 };
 
+// GeneralsX @refactor Android port 01/01/2027 Every field gained a default: a LobbyEntry is
+// now built by copying one of these and filling in what the room's settings document
+// carried, so a key the host never set (a lobby created before superweapons were limited,
+// say) reads as the same value the game itself would use rather than as whatever bytes the
+// stack had lying around.
 struct LobbyEntry
 {
 	int64_t lobbyID = -1;
 
-	int64_t owner;
+	// GeneralsX @feature Android port 01/01/2027 The service knew a lobby by an integer it
+	// handed out; the room here is a Postgres row, so it has a uuid (which names the realtime
+	// channel), a short code a player can type to find it, and a state ("waiting", "ingame",
+	// "closed") that says whether it is still a lobby at all.
+	std::string room_uuid;
+	std::string code;
+	std::string state;
+
+	// GeneralsX @feature Android port 01/01/2027 The settings document, kept verbatim. The
+	// server never interprets it beyond "name" and "password", so this is the client's own
+	// storage -- and the reason changing one setting means sending the whole document: it is
+	// easier to merge a copy of what we have than to guess what the other keys held. It also
+	// carries the AI slots, which are not members because a member is a person with a login.
+	nlohmann::json settings;
+
+	int64_t owner = -1;
 	std::string name;
 	std::string map_name;
 	std::string map_path;
-	bool map_official;
-	int current_players;
-	int max_players;
-	bool vanilla_teams;
-	uint32_t starting_cash;
-	bool limit_superweapons;
-	bool track_stats;
-	bool allow_observers;
-	uint16_t max_cam_height;
+	bool map_official = false;
+	int current_players = 0;
+	int max_players = 0;
+	bool vanilla_teams = false;
+	uint32_t starting_cash = 0;
+	bool limit_superweapons = false;
+	bool track_stats = false;
+	bool allow_observers = false;
+	uint16_t max_cam_height = 0;
 
-	uint32_t exe_crc;
-	uint32_t ini_crc;
+	uint32_t exe_crc = 0;
+	uint32_t ini_crc = 0;
 
 	uint64_t match_id = 0;
 
@@ -70,13 +90,13 @@ struct LobbyEntry
 
 	int rng_seed = -1;
 
-	bool passworded;
+	bool passworded = false;
 	std::string password;
 
 	std::vector<LobbyMemberEntry> members;
 
 	std::string region;
-	int latency;
+	int latency = 0;
 };
 
 enum class EJoinLobbyResult
@@ -195,6 +215,24 @@ public:
 
 	void UpdateCurrentLobby_ForceReady();
 
+	// GeneralsX @feature Android port 01/01/2027 The four lobby actions that were WebSocket
+	// pushes (start, ready, set password, clear password) are RPC calls now, so they live here
+	// rather than on the socket. StartGame is the durable half of the host pressing start: the
+	// channel push tells everyone at once, this makes the room "ingame" so a player who missed
+	// the push still starts on their next poll, and the database is what refuses the press while
+	// somebody is not ready.
+	void StartGame();
+	void SetReady(bool bReady);
+	void SetLobbyPassword(std::string strPassword);
+	void RemoveLobbyPassword();
+
+	// GeneralsX @bugfix Android port 07/11/2026 - sync with upstream: callback now reports success/failure, needed by WOLQuickMatchMenu.cpp/WOLGameSetupMenu.cpp callers.
+	// The room as the database sees it, from go__room_state: lobby fields, then a member vector
+	// with one entry per game slot (a person, an AI, or an open/closed seat). fnCallback runs
+	// once with whether the room is still there -- false means it was closed or we were kicked,
+	// and this has already left the lobby.
+	void UpdateRoomDataCache(std::function<void(bool)> fnCallback = nullptr);
+
 	void SetLobbyListDirty()
 	{
 		m_bLobbyListDirty = true;
@@ -266,9 +304,6 @@ public:
 	{
 		m_callbackStartGamePacket = nullptr;
 	}
-
-	// periodically force refresh the lobby for data accuracy
-	int64_t m_lastForceRefresh = 0;
 
 	void Tick();
 
@@ -358,9 +393,6 @@ public:
 		}
 		return false;
 	}
-
-	// GeneralsX @bugfix Android port 07/11/2026 - sync with upstream: callback now reports success/failure, needed by WOLQuickMatchMenu.cpp/WOLGameSetupMenu.cpp callers
-	void UpdateRoomDataCache(std::function<void(bool)> fnCallback = nullptr);
 
 	std::function<void(LobbyMemberEntry)> m_cbPlayerDoesntHaveMap = nullptr;
 	void RegisterForPlayerDoesntHaveMapCallback(std::function<void(LobbyMemberEntry)> cb)
@@ -486,10 +518,55 @@ public:
 private:
 	std::function<void(bool)> m_cb_CreateLobbyPendingCallback = nullptr;
 
+	// GeneralsX @feature Android port 01/01/2027 The three shapes every lobby edit takes now.
+	// SendMySlot and SendHostSlot are one RPC each (go_update_my_slot for the row this player
+	// owns, go_host_update_slot for someone else's, which the database refuses unless the
+	// caller is the host); SendSettings writes the whole document back, which is what the map,
+	// the cash, the camera height and the AI seats need, since those are not columns.
+	// All three keep a copy of what they sent and, on failure, log it: the poll below is what
+	// makes the screen match the room again either way.
+	void SendMySlot(const nlohmann::json& jsonFields, std::function<void(bool)> cbOnDone = nullptr);
+	void SendHostSlot(int64_t targetUserID, const nlohmann::json& jsonFields, std::function<void(bool)> cbOnDone = nullptr);
+	void SendSettings(std::function<void(bool)> cbOnDone = nullptr);
+
+	// GeneralsX @feature Android port 01/01/2027 Reads one go__room_state / go_list_lobbies
+	// reply into the structures the menus read. Returns false when the room is not ours any
+	// more -- closed, or this player is no longer in it -- which it has already left by then.
+	// Applying a state also joins the realtime channel of the room it names, so the channel
+	// always matches the lobby.
+	bool ApplyRoomState(const nlohmann::json& jsonRoom);
+	void BuildDenseMembers(LobbyEntry& lobbyEntry);
+
+	// GeneralsX @feature Android port 01/01/2027 The service used to push the lobby and every
+	// lobby list changed; a channel only carries what is broadcast on it, so the room is polled
+	// while in a lobby and the list is marked stale on a timer. PollCurrentRoom does one read,
+	// one at a time (m_bRoomPollInFlight), and PollLobbyListDirty only raises the flag the game
+	// list already consumes.
+	void PollCurrentRoom();
+	void PollLobbyListDirty();
+	int64_t m_nextRoomPollTime = 0;
+	bool m_bRoomPollInFlight = false;
+	int64_t m_nextListStaleTime = 0;
+
+	// GeneralsX @feature Android port 01/01/2027 Ready is a database column now rather than a
+	// socket push, and the lobby reads itself on a clock, so the value last written is kept to
+	// stop every poll that redraws the same lobby from writing it again. -1 means nothing has
+	// been sent for this lobby yet, which is what makes a fresh join send it once.
+	int m_nReadySent = -1;
+
+	// GeneralsX @feature Android port 01/01/2027 The host's start is seen both on the channel and
+	// in the room state; whichever arrives first launches the game and this stops the other.
+	bool m_bStartObserved = false;
+
 	std::function<void(EJoinLobbyResult)> m_callbackJoinedLobby = nullptr;
 
 	LobbyEntry m_CurrentLobby;
 
+	// GeneralsX @feature Android port 01/01/2027 GeneralsOnline issued short-lived TURN
+	// credentials with a lobby ticket; this backend issues none, so these stay empty and the mesh
+	// is left with its own STUN servers (NetworkMesh.cpp) to find a route. The fields and their
+	// getters remain because the mesh still asks, and because a relay is the first thing a
+	// cross-NAT phone game needs if direct pairs ever fail.
 	std::string m_strTURNUsername = "";
 	std::string m_strTURNToken = "";
 

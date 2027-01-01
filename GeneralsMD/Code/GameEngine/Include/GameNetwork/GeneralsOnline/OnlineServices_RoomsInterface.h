@@ -101,19 +101,11 @@ class NGMP_OnlineServices_RoomsInterface
 public:
 	NGMP_OnlineServices_RoomsInterface();
 
+	// GeneralsX @refactor Android port 01/01/2027 JoinRoom/LeaveRoom and the pending
+	// join callback are gone with the group rooms this backend does not have: a
+	// player is either in a lobby (see NGMP_OnlineServices_LobbyInterface, which owns
+	// the realtime channel) or nowhere.
 	void GetRoomList(std::function<void(void)> cb);
-
-	std::function<void()> m_PendingRoomJoinCompleteCallback = nullptr;
-	void JoinRoom(int roomIndex, std::function<void()> onStartCallback, std::function<void()> onCompleteCallback);
-
-	void LeaveRoom()
-	{
-		std::shared_ptr<WebSocket> pWS = NGMP_OnlineServicesManager::GetWebSocket();
-		if (pWS != nullptr)
-		{
-			pWS->SendData_LeaveNetworkRoom();
-		}
-	}
 
 	std::function<void(UnicodeString strMessage, Color color)> m_OnChatCallback = nullptr;
 	void RegisterForChatCallback(std::function<void(UnicodeString strMessage, Color color)> cb)

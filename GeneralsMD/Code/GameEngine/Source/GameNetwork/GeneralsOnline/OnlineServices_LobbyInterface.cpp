@@ -76,14 +76,257 @@ static std::string gxResolveCustomMapPath(const std::string& receivedMapPath)
 	return std::format("{}{}{}{}{}", userMapDir.str(), sep, stem.str(), sep, leaf.str());
 }
 
-struct JoinLobbyResponse
+// GeneralsX @refactor Android port 01/01/2027 GeneralsOnline answered a lobby read with a
+// documented object, so the fields were declared next to a deserializer. The backend answers
+// with a settings document this client writes for itself plus one row per seat, so the reads are
+// keyed lookups: these four treat a missing or wrongly typed key as "not set" rather than as an
+// exception, because what a lobby carries is whatever the last host left there, and dropping a
+// frame over it would be a worse outcome than showing a default.
+static std::string gxStr(const nlohmann::json& jsonRoot, const char* szKey, const std::string& strDefault = std::string())
 {
-	bool success = false;
-	std::string turn_username;
-	std::string turn_token;
+	if (!jsonRoot.is_object() || !jsonRoot.contains(szKey) || !jsonRoot[szKey].is_string())
+		return strDefault;
+	return jsonRoot[szKey].get<std::string>();
+}
 
-	NLOHMANN_DEFINE_TYPE_INTRUSIVE(JoinLobbyResponse, success, turn_username, turn_token)
-};
+static int gxInt(const nlohmann::json& jsonRoot, const char* szKey, int nDefault = 0)
+{
+	if (!jsonRoot.is_object() || !jsonRoot.contains(szKey) || !jsonRoot[szKey].is_number())
+		return nDefault;
+	return jsonRoot[szKey].get<int>();
+}
+
+static int64_t gxInt64(const nlohmann::json& jsonRoot, const char* szKey, int64_t nDefault = -1)
+{
+	if (!jsonRoot.is_object() || !jsonRoot.contains(szKey) || !jsonRoot[szKey].is_number())
+		return nDefault;
+	return jsonRoot[szKey].get<int64_t>();
+}
+
+static bool gxBool(const nlohmann::json& jsonRoot, const char* szKey, bool bDefault = false)
+{
+	if (!jsonRoot.is_object() || !jsonRoot.contains(szKey) || !jsonRoot[szKey].is_boolean())
+		return bDefault;
+	return jsonRoot[szKey].get<bool>();
+}
+
+// The timers in this file are all milliseconds since the epoch, which is also what the
+// countdown code in NGMPGame compares against.
+static int64_t gxNowMS(void)
+{
+	return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+// GeneralsX @feature Android port 01/01/2027 What the database said when it refused a call.
+// PostgREST turns a raise_exception into HTTP 400 with {code, message}, so the text is the only
+// difference between "that lobby is gone" and "the network blinked" -- which is why the callers
+// that must not treat one as the other ask here rather than guessing from the status.
+static void gxLogFailure(const char* szWhat, int statusCode, const nlohmann::json& jsonBody)
+{
+	std::string strMessage = jsonBody.is_object() ? gxStr(jsonBody, "message", jsonBody.dump()) : jsonBody.dump();
+	NetworkLog(ELogVerbosity::LOG_RELEASE, "[NGMP] %s failed (HTTP %d): %s", szWhat, statusCode, strMessage.c_str());
+}
+
+// Case-insensitive because the message is prose written by whoever authored the migration, not a
+// code the two sides agree on. Compared a character at a time so this needs no locale header.
+static bool gxRpcSays(const nlohmann::json& jsonBody, const char* szPhrase)
+{
+	if (!jsonBody.is_object() || !jsonBody.contains("message") || !jsonBody["message"].is_string())
+		return false;
+
+	const std::string strMessage = jsonBody["message"].get<std::string>();
+	const size_t nPhraseLen = strlen(szPhrase);
+	if (nPhraseLen == 0 || strMessage.size() < nPhraseLen)
+		return false;
+
+	for (size_t i = 0; i + nPhraseLen <= strMessage.size(); ++i)
+	{
+		size_t nMatched = 0;
+		while (nMatched < nPhraseLen)
+		{
+			char a = strMessage[i + nMatched];
+			char b = szPhrase[nMatched];
+			if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+			if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+			if (a != b)
+				break;
+			++nMatched;
+		}
+
+		if (nMatched == nPhraseLen)
+			return true;
+	}
+
+	return false;
+}
+
+// GeneralsX @feature Android port 01/01/2027 Fills the parts of a LobbyEntry the client owns from
+// the room's settings document, which is the whole of the game options: map, cap, cash, factions
+// allowed, superweapons, stats, observers, camera height, the two checksums, and the AI seats.
+// Taking the parent object rather than the document lets one function serve both replies, because
+// a lobby-list row keeps the title next to the document while a room state keeps it only inside.
+static void gxApplySettingsInto(const nlohmann::json& jsonLobby, LobbyEntry& lobbyEntry)
+{
+	if (!jsonLobby.is_object())
+		return;
+
+	const nlohmann::json jsonSettings = jsonLobby.contains("settings") && jsonLobby["settings"].is_object()
+		? jsonLobby["settings"]
+		: nlohmann::json::object();
+
+	lobbyEntry.settings = jsonSettings;
+
+	lobbyEntry.name = gxStr(jsonSettings, "name", gxStr(jsonLobby, "name"));
+	lobbyEntry.map_name = gxStr(jsonSettings, "map_name");
+	lobbyEntry.map_path = gxStr(jsonSettings, "map_path");
+	lobbyEntry.map_official = gxBool(jsonSettings, "is_map_official", false);
+	lobbyEntry.max_players = gxInt(jsonSettings, "max_players", MAX_SLOTS);
+	lobbyEntry.vanilla_teams = gxBool(jsonSettings, "vanilla_teams", false);
+	lobbyEntry.starting_cash = (uint32_t)gxInt(jsonSettings, "starting_cash", 10000);
+	lobbyEntry.limit_superweapons = gxBool(jsonSettings, "limit_superweapons", false);
+	lobbyEntry.track_stats = gxBool(jsonSettings, "track_stats", true);
+	lobbyEntry.allow_observers = gxBool(jsonSettings, "allow_observers", false);
+	lobbyEntry.max_cam_height = (uint16_t)gxInt(jsonSettings, "max_cam_height", 0);
+	lobbyEntry.exe_crc = (uint32_t)gxInt64(jsonSettings, "exe_crc", 0);
+	lobbyEntry.ini_crc = (uint32_t)gxInt64(jsonSettings, "ini_crc", 0);
+	lobbyEntry.match_id = (uint64_t)gxInt64(jsonSettings, "match_id", 0);
+	lobbyEntry.lobby_type = (ELobbyType)gxInt(jsonSettings, "lobby_type", (int)ELobbyType::CustomGame);
+	lobbyEntry.password = gxStr(jsonSettings, "password");
+
+	// A room state carries the password in the document, so its lock is whether that is non-empty.
+	// A lobby-list row has the password stripped before it reaches anyone, and its own "passworded"
+	// flag -- set by the caller -- is all a stranger is told.
+	if (jsonSettings.contains("password"))
+	{
+		lobbyEntry.passworded = !lobbyEntry.password.empty();
+	}
+}
+
+// GeneralsX @feature Android port 01/01/2027 One row of the room's members: a person, never an
+// AI (an AI has no account to key a row on, see gxAISeatFor). The seat index comes from the
+// database, and a row naming a seat outside the game's eight is dropped here rather than
+// clamped, so a damaged document loses one player instead of writing past the slot array.
+static bool gxMemberRowFromJSON(const nlohmann::json& jsonMember, LobbyMemberEntry& memberEntry)
+{
+	const int nSlot = gxInt(jsonMember, "slot", -1);
+	if (nSlot < 0 || nSlot >= MAX_SLOTS)
+		return false;
+
+	memberEntry.user_id = gxInt64(jsonMember, "user_id", -1);
+	if (memberEntry.user_id < 0)
+		return false;
+
+	memberEntry.display_name = gxStr(jsonMember, "name", "PLAYER");
+	memberEntry.m_bIsReady = gxBool(jsonMember, "ready", false);
+	memberEntry.m_SlotIndex = (uint16_t)nSlot;
+	memberEntry.m_SlotState = (uint16_t)gxInt(jsonMember, "slot_state", SlotState::SLOT_PLAYER);
+	memberEntry.side = gxInt(jsonMember, "faction", -1);
+	memberEntry.color = gxInt(jsonMember, "color", -1);
+	memberEntry.team = gxInt(jsonMember, "team", -1);
+	memberEntry.startpos = gxInt(jsonMember, "start_pos", -1);
+	memberEntry.has_map = gxBool(jsonMember, "has_map", true);
+	memberEntry.preferredPort = (uint16_t)gxInt(jsonMember, "preferred_port", 0);
+	return true;
+}
+
+// GeneralsX @feature Android port 01/01/2027 The AI seats of the settings document, as an array
+// of {slot, slot_state, faction, color, team, start_pos}. NGMPGame::UpdateSlotsFromCurrentLobby
+// reads one entry per game slot in slot order, so the seats are kept here as a sparse list and
+// expanded into that dense vector when a room state arrives.
+static const nlohmann::json& gxAISlots(const LobbyEntry& lobbyEntry)
+{
+	static const nlohmann::json jsonEmpty = nlohmann::json::array();
+	if (!lobbyEntry.settings.is_object() || !lobbyEntry.settings.contains("ai_slots") || !lobbyEntry.settings["ai_slots"].is_array())
+		return jsonEmpty;
+	return lobbyEntry.settings["ai_slots"];
+}
+
+// Does this slot hold an AI seat right now? Finding out must never add one, which is why it is a
+// separate question from gxAISlotFor.
+static bool gxAISlotHeld(const LobbyEntry& lobbyEntry, int nSlot)
+{
+	for (const nlohmann::json& jsonSeat : gxAISlots(lobbyEntry))
+	{
+		if (gxInt(jsonSeat, "slot", -1) == nSlot)
+			return true;
+	}
+	return false;
+}
+
+// Finds the host's seat for this slot, adding an empty one if the slot has none. Returns null
+// only when the settings document itself is unusable, which the callers report rather than fix.
+static nlohmann::json* gxAISlotFor(LobbyEntry& lobbyEntry, int nSlot)
+{
+	if (!lobbyEntry.settings.is_object())
+		return nullptr;
+
+	nlohmann::json& jsonSlots = lobbyEntry.settings["ai_slots"];
+	if (!jsonSlots.is_array())
+		jsonSlots = nlohmann::json::array();
+
+	for (nlohmann::json& jsonSeat : jsonSlots)
+	{
+		if (gxInt(jsonSeat, "slot", -1) == nSlot)
+			return &jsonSeat;
+	}
+
+	jsonSlots.push_back(nlohmann::json::object());
+	return &jsonSlots.back();
+}
+
+// Takes a seat for the host: the seat is created with the difficulty asked for and every play
+// property left at "random", which is what the game setup menu shows a freshly AI-filled slot as.
+static void gxTakeAISlot(LobbyEntry& lobbyEntry, int nSlot, int nSlotState)
+{
+	if (nSlot < 0 || nSlot >= MAX_SLOTS)
+		return;
+
+	nlohmann::json* pSeat = gxAISlotFor(lobbyEntry, nSlot);
+	if (pSeat == nullptr)
+		return;
+
+	(*pSeat)["slot"] = nSlot;
+	(*pSeat)["slot_state"] = nSlotState;
+	(*pSeat)["faction"] = -1;
+	(*pSeat)["color"] = -1;
+	(*pSeat)["team"] = -1;
+	(*pSeat)["start_pos"] = -1;
+}
+
+static void gxFreeAISlot(LobbyEntry& lobbyEntry, int nSlot)
+{
+	if (!lobbyEntry.settings.is_object() || !lobbyEntry.settings.contains("ai_slots") || !lobbyEntry.settings["ai_slots"].is_array())
+		return;
+
+	nlohmann::json& jsonSlots = lobbyEntry.settings["ai_slots"];
+	for (size_t i = 0; i < jsonSlots.size(); ++i)
+	{
+		if (gxInt(jsonSlots[i], "slot", -1) == nSlot)
+		{
+			jsonSlots.erase(jsonSlots.begin() + (std::ptrdiff_t)i);
+			return;
+		}
+	}
+}
+
+// Changes one field of a seat that is already held. The menu only offers AI controls for slots
+// it currently shows as an AI, so a missing seat means this client's view of the lobby is older
+// than the host's edit; reporting that is more useful than writing a seat nobody asked for.
+static bool gxSetAISlotField(LobbyEntry& lobbyEntry, int nSlot, const char* szKey, int nValue)
+{
+	if (!gxAISlotHeld(lobbyEntry, nSlot))
+	{
+		NetworkLog(ELogVerbosity::LOG_RELEASE, "[NGMP] AI slot %d holds no seat, %s not sent", nSlot, szKey);
+		return false;
+	}
+
+	nlohmann::json* pSeat = gxAISlotFor(lobbyEntry, nSlot);
+	if (pSeat == nullptr)
+		return false;
+
+	(*pSeat)[szKey] = nValue;
+	return true;
+}
 
 UnicodeString NGMP_OnlineServices_LobbyInterface::GetCurrentLobbyDisplayName()
 {
@@ -121,38 +364,142 @@ AsciiString NGMP_OnlineServices_LobbyInterface::GetCurrentLobbyMapPath()
 	return strPath;
 }
 
-enum class ELobbyUpdateField
+// GeneralsX @refactor Android port 01/01/2027 The eleven field ids GeneralsOnline's single lobby
+// endpoint took are gone: the room's parts are now three writes -- go_update_my_slot for this
+// player's own row, go_host_update_slot for somebody else's, and go_set_settings for the
+// document that holds the map, the cash and the AI seats. Which one a menu action needs is now
+// obvious from its name instead of from a number the server unpacked.
+//
+// Every write carries only what changed. The database applies its own rules to it (still the
+// host, still waiting, seat in range) and answers with an error this client logs; the room then
+// arrives intact on the next poll, so a rejected edit cannot leave the screen holding a state
+// that never existed.
+
+// GeneralsX @tweak Android port 01/01/2027 Any lobby edit cancels the host's auto-start countdown
+// because it can un-accept a player. Eight functions did these two lines; one does them now.
+static void gxStopAutoStart(void)
 {
-	LOBBY_MAP = 0,
-	MY_SIDE = 1,
-	MY_COLOR = 2,
-	MY_START_POS = 3,
-	MY_TEAM = 4,
-	LOBBY_STARTING_CASH = 5,
-	LOBBY_LIMIT_SUPERWEAPONS = 6,
-	HOST_ACTION_FORCE_START = 7,
-	LOCAL_PLAYER_HAS_MAP = 8,
-	UNUSED_1 = 9,
-	UNUSED_2 = 10,
-	HOST_ACTION_KICK_USER = 11,
-	HOST_ACTION_SET_SLOT_STATE = 12,
-	AI_SIDE = 13,
-	AI_COLOR = 14,
-	AI_TEAM = 15,
-	AI_START_POS = 16,
-	MAX_CAMERA_HEIGHT = 17,
-	JOINABILITY = 18
-};
+	NGMP_OnlineServices_LobbyInterface* pLobbyInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_LobbyInterface>();
+	if (pLobbyInterface != nullptr)
+	{
+		pLobbyInterface->ClearAutoReadyCountdown();
+	}
+
+	if (TheNGMPGame != nullptr && TheNGMPGame->IsCountdownStarted())
+	{
+		TheNGMPGame->StopCountdown();
+	}
+}
+
+// The room this client is in, by the id the realtime channel and every RPC take. Empty whenever
+// IsInLobby() is false, which is how the three senders below refuse an edit made from a screen
+// that is already on its way out.
+static std::string gxCurrentRoomID(void)
+{
+	NGMP_OnlineServices_LobbyInterface* pLobbyInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_LobbyInterface>();
+	if (pLobbyInterface == nullptr || !pLobbyInterface->IsInLobby())
+		return std::string();
+	return pLobbyInterface->GetCurrentLobby().room_uuid;
+}
+
+void NGMP_OnlineServices_LobbyInterface::SendMySlot(const nlohmann::json& jsonFields, std::function<void(bool)> cbOnDone)
+{
+	std::string strRoomID = gxCurrentRoomID();
+	if (strRoomID.empty())
+	{
+		if (cbOnDone != nullptr)
+		{
+			cbOnDone(false);
+		}
+		return;
+	}
+
+	nlohmann::json jsonArgs;
+	jsonArgs["p_room"] = strRoomID;
+	jsonArgs["p_fields"] = jsonFields;
+
+	NGMP_OnlineServicesManager::PostRpc("go_update_my_slot", jsonArgs,
+		[cbOnDone](bool bSuccess, int statusCode, nlohmann::json jsonBody)
+		{
+			if (!bSuccess)
+			{
+				gxLogFailure("Updating this player's seat", statusCode, jsonBody);
+			}
+			if (cbOnDone != nullptr)
+			{
+				cbOnDone(bSuccess);
+			}
+		});
+}
+
+void NGMP_OnlineServices_LobbyInterface::SendHostSlot(int64_t targetUserID, const nlohmann::json& jsonFields, std::function<void(bool)> cbOnDone)
+{
+	std::string strRoomID = gxCurrentRoomID();
+	if (strRoomID.empty())
+	{
+		if (cbOnDone != nullptr)
+		{
+			cbOnDone(false);
+		}
+		return;
+	}
+
+	nlohmann::json jsonArgs;
+	jsonArgs["p_room"] = strRoomID;
+	jsonArgs["p_user_id"] = targetUserID;
+	jsonArgs["p_fields"] = jsonFields;
+
+	NGMP_OnlineServicesManager::PostRpc("go_host_update_slot", jsonArgs,
+		[cbOnDone](bool bSuccess, int statusCode, nlohmann::json jsonBody)
+		{
+			if (!bSuccess)
+			{
+				gxLogFailure("Updating another player's seat", statusCode, jsonBody);
+			}
+			if (cbOnDone != nullptr)
+			{
+				cbOnDone(bSuccess);
+			}
+		});
+}
+
+void NGMP_OnlineServices_LobbyInterface::SendSettings(std::function<void(bool)> cbOnDone)
+{
+	if (!IsInLobby() || m_CurrentLobby.room_uuid.empty())
+	{
+		if (cbOnDone != nullptr)
+		{
+			cbOnDone(false);
+		}
+		return;
+	}
+
+	// GeneralsX @feature Android port 01/01/2027 The name and the password are read out of the
+	// document into their own columns by the database, so a settings write is also how the lobby
+	// list keeps showing the right title and lock.
+	nlohmann::json jsonArgs;
+	jsonArgs["p_room"] = m_CurrentLobby.room_uuid;
+	jsonArgs["p_settings"] = m_CurrentLobby.settings;
+
+	std::string strUUID = m_CurrentLobby.room_uuid;
+	NGMP_OnlineServicesManager::PostRpc("go_set_settings", jsonArgs,
+		[strUUID, cbOnDone](bool bSuccess, int statusCode, nlohmann::json jsonBody)
+		{
+			if (!bSuccess)
+			{
+				NetworkLog(ELogVerbosity::LOG_RELEASE, "[NGMP] Settings for room %s were refused (HTTP %d)", strUUID.c_str(), statusCode);
+				gxLogFailure("Saving the lobby settings", statusCode, jsonBody);
+			}
+			if (cbOnDone != nullptr)
+			{
+				cbOnDone(bSuccess);
+			}
+		});
+}
 
 void NGMP_OnlineServices_LobbyInterface::UpdateCurrentLobby_Map(UnicodeString strMap, AsciiString strMapPath, bool bIsOfficial, int newMaxPlayers)
 {
-	// reset autostart if host changes anything (because ready flag will reset too)
-	ClearAutoReadyCountdown();
-	if (TheNGMPGame && TheNGMPGame->IsCountdownStarted())
-		TheNGMPGame->StopCountdown();
-
-	std::string strURI = std::format("{}/{}", NGMP_OnlineServicesManager::GetAPIEndpoint("Lobby"), m_CurrentLobby.lobbyID);
-	std::map<std::string, std::string> mapHeaders;
+	gxStopAutoStart();
 
 	// sanitize map path
 	// we need to parse out the map name for custom maps... its an absolute path
@@ -163,63 +510,46 @@ void NGMP_OnlineServices_LobbyInterface::UpdateCurrentLobby_Map(UnicodeString st
 	// CreateLobby sends it and every client's game list reads it (LobbyUtils, from_utf8). Taken
 	// through an 8-bit AsciiString instead, a Russian install listed "Турнир Б" on every PC as
 	// `"C@=8@ (4)` -- each letter with its high byte cut off.
-	nlohmann::json j;
-	j["field"] = ELobbyUpdateField::LOBBY_MAP;
-	j["map"] = to_utf8(strMap.str());
-	j["map_path"] = sanitizedMapPath.str();
-	j["map_official"] = bIsOfficial;
-	j["max_players"] = newMaxPlayers;
-	std::string strPostData = j.dump();
+	m_CurrentLobby.settings["map_name"] = to_utf8(strMap.str());
+	m_CurrentLobby.settings["map_path"] = sanitizedMapPath.str();
+	m_CurrentLobby.settings["is_map_official"] = bIsOfficial;
+	m_CurrentLobby.settings["max_players"] = newMaxPlayers;
 
-	// convert
-	NGMP_OnlineServicesManager::GetInstance()->GetHTTPManager()->SendPOSTRequest(strURI.c_str(), EIPProtocolVersion::DONT_CARE, mapHeaders, strPostData.c_str(), [=](bool bSuccess, int statusCode, std::string strBody, HTTPRequest* pReq)
+	// GeneralsX @feature Android port 01/01/2027 A seat beyond the new cap is not a seat any
+	// more: the menu stops drawing it, and an AI left behind would be a player the map has no
+	// start position for.
+	if (m_CurrentLobby.settings.contains("ai_slots") && m_CurrentLobby.settings["ai_slots"].is_array())
+	{
+		nlohmann::json& jsonSlots = m_CurrentLobby.settings["ai_slots"];
+		for (size_t i = jsonSlots.size(); i-- > 0;)
 		{
-			
-		});
+			if (gxInt(jsonSlots[i], "slot", 0) >= newMaxPlayers)
+			{
+				jsonSlots.erase(jsonSlots.begin() + (std::ptrdiff_t)i);
+			}
+		}
+	}
+
+	SendSettings();
+
+	// Whether this client still has the map is a question the new map just reopened.
+	UpdateCurrentLobby_HasMap();
 }
 
 void NGMP_OnlineServices_LobbyInterface::UpdateCurrentLobby_LimitSuperweapons(bool bLimitSuperweapons)
 {
-	// reset autostart if host changes anything (because ready flag will reset too)
-	ClearAutoReadyCountdown();
-	if (TheNGMPGame && TheNGMPGame->IsCountdownStarted())
-		TheNGMPGame->StopCountdown();
+	gxStopAutoStart();
 
-	std::string strURI = std::format("{}/{}", NGMP_OnlineServicesManager::GetAPIEndpoint("Lobby"), m_CurrentLobby.lobbyID);
-	std::map<std::string, std::string> mapHeaders;
-
-	nlohmann::json j;
-	j["field"] = ELobbyUpdateField::LOBBY_LIMIT_SUPERWEAPONS;
-	j["limit_superweapons"] = bLimitSuperweapons;
-	std::string strPostData = j.dump();
-
-	// convert
-	NGMP_OnlineServicesManager::GetInstance()->GetHTTPManager()->SendPOSTRequest(strURI.c_str(), EIPProtocolVersion::DONT_CARE, mapHeaders, strPostData.c_str(), [=](bool bSuccess, int statusCode, std::string strBody, HTTPRequest* pReq)
-		{
-
-		});
+	m_CurrentLobby.settings["limit_superweapons"] = bLimitSuperweapons;
+	SendSettings();
 }
 
 void NGMP_OnlineServices_LobbyInterface::UpdateCurrentLobby_StartingCash(UnsignedInt startingCashValue)
 {
-	// reset autostart if host changes anything (because ready flag will reset too)
-	ClearAutoReadyCountdown();
-	if (TheNGMPGame && TheNGMPGame->IsCountdownStarted())
-		TheNGMPGame->StopCountdown();
+	gxStopAutoStart();
 
-	std::string strURI = std::format("{}/{}", NGMP_OnlineServicesManager::GetAPIEndpoint("Lobby"), m_CurrentLobby.lobbyID);
-	std::map<std::string, std::string> mapHeaders;
-
-	nlohmann::json j;
-	j["field"] = ELobbyUpdateField::LOBBY_STARTING_CASH;
-	j["startingcash"] = startingCashValue;
-	std::string strPostData = j.dump();
-
-	// convert
-	NGMP_OnlineServicesManager::GetInstance()->GetHTTPManager()->SendPOSTRequest(strURI.c_str(), EIPProtocolVersion::DONT_CARE, mapHeaders, strPostData.c_str(), [=](bool bSuccess, int statusCode, std::string strBody, HTTPRequest* pReq)
-		{
-
-		});
+	m_CurrentLobby.settings["starting_cash"] = startingCashValue;
+	SendSettings();
 }
 
 void NGMP_OnlineServices_LobbyInterface::UpdateCurrentLobby_HasMap()
@@ -227,91 +557,54 @@ void NGMP_OnlineServices_LobbyInterface::UpdateCurrentLobby_HasMap()
 	// do we have the map?
 	bool bHasMap = TheMapCache->findMap(AsciiString(m_CurrentLobby.map_path.c_str()));
 
-	std::string strURI = std::format("{}/{}", NGMP_OnlineServicesManager::GetAPIEndpoint("Lobby"), m_CurrentLobby.lobbyID);
-	std::map<std::string, std::string> mapHeaders;
-
-	nlohmann::json j;
-	j["field"] = ELobbyUpdateField::LOCAL_PLAYER_HAS_MAP;
-	j["has_map"] = bHasMap;
-	std::string strPostData = j.dump();
-
-	// convert
-	NGMP_OnlineServicesManager::GetInstance()->GetHTTPManager()->SendPOSTRequest(strURI.c_str(), EIPProtocolVersion::DONT_CARE, mapHeaders, strPostData.c_str(), [=](bool bSuccess, int statusCode, std::string strBody, HTTPRequest* pReq)
-		{
-
-		});
+	nlohmann::json jsonFields;
+	jsonFields["has_map"] = bHasMap;
+	SendMySlot(jsonFields);
 }
 
 // start AI
 void NGMP_OnlineServices_LobbyInterface::UpdateCurrentLobby_AISide(int slot, int side, int updatedStartPos)
 {
-	// reset autostart if host changes anything (because ready flag will reset too). This occurs on client too, but nothing happens for them
-	ClearAutoReadyCountdown();
-	if (TheNGMPGame && TheNGMPGame->IsCountdownStarted())
-		TheNGMPGame->StopCountdown();
+	gxStopAutoStart();
 
-	std::string strURI = std::format("{}/{}", NGMP_OnlineServicesManager::GetAPIEndpoint("Lobby"), m_CurrentLobby.lobbyID);
-	std::map<std::string, std::string> mapHeaders;
-
-	nlohmann::json j;
-	j["field"] = ELobbyUpdateField::AI_SIDE;
-	j["slot"] = slot;
-	j["side"] = side;
-	j["start_pos"] = updatedStartPos;
-	std::string strPostData = j.dump();
-
-	// convert
-	NGMP_OnlineServicesManager::GetInstance()->GetHTTPManager()->SendPOSTRequest(strURI.c_str(), EIPProtocolVersion::DONT_CARE, mapHeaders, strPostData.c_str(), [=](bool bSuccess, int statusCode, std::string strBody, HTTPRequest* pReq)
-		{
-
-		});
+	bool bChanged = gxSetAISlotField(m_CurrentLobby, slot, "faction", side);
+	bChanged = gxSetAISlotField(m_CurrentLobby, slot, "start_pos", updatedStartPos) || bChanged;
+	if (bChanged)
+	{
+		SendSettings();
+	}
 }
 
 void NGMP_OnlineServices_LobbyInterface::UpdateCurrentLobby_AITeam(int slot, int team)
 {
-	// reset autostart if host changes anything (because ready flag will reset too). This occurs on client too, but nothing happens for them
-	ClearAutoReadyCountdown();
-	if (TheNGMPGame && TheNGMPGame->IsCountdownStarted())
-		TheNGMPGame->StopCountdown();
+	gxStopAutoStart();
 
-	std::string strURI = std::format("{}/{}", NGMP_OnlineServicesManager::GetAPIEndpoint("Lobby"), m_CurrentLobby.lobbyID);
-	std::map<std::string, std::string> mapHeaders;
-
-	nlohmann::json j;
-	j["field"] = ELobbyUpdateField::AI_TEAM;
-	j["slot"] = slot;
-	j["team"] = team;
-	std::string strPostData = j.dump();
-
-	// convert
-	NGMP_OnlineServicesManager::GetInstance()->GetHTTPManager()->SendPOSTRequest(strURI.c_str(), EIPProtocolVersion::DONT_CARE, mapHeaders, strPostData.c_str(), [=](bool bSuccess, int statusCode, std::string strBody, HTTPRequest* pReq)
-		{
-
-		});
+	if (gxSetAISlotField(m_CurrentLobby, slot, "team", team))
+	{
+		SendSettings();
+	}
 }
 
 void NGMP_OnlineServices_LobbyInterface::UpdateCurrentLobby_AIStartPos(int slot, int startpos)
 {
-	// reset autostart if host changes anything (because ready flag will reset too). This occurs on client too, but nothing happens for them
-	ClearAutoReadyCountdown();
-	if (TheNGMPGame && TheNGMPGame->IsCountdownStarted())
-		TheNGMPGame->StopCountdown();
+	gxStopAutoStart();
 
-	std::string strURI = std::format("{}/{}", NGMP_OnlineServicesManager::GetAPIEndpoint("Lobby"), m_CurrentLobby.lobbyID);
-	std::map<std::string, std::string> mapHeaders;
-
-	nlohmann::json j;
-	j["field"] = ELobbyUpdateField::AI_START_POS;
-	j["slot"] = slot;
-	j["start_pos"] = startpos;
-	std::string strPostData = j.dump();
-
-	// convert
-	NGMP_OnlineServicesManager::GetInstance()->GetHTTPManager()->SendPOSTRequest(strURI.c_str(), EIPProtocolVersion::DONT_CARE, mapHeaders, strPostData.c_str(), [=](bool bSuccess, int statusCode, std::string strBody, HTTPRequest* pReq)
-		{
-
-		});
+	if (gxSetAISlotField(m_CurrentLobby, slot, "start_pos", startpos))
+	{
+		SendSettings();
+	}
 }
+
+void NGMP_OnlineServices_LobbyInterface::UpdateCurrentLobby_AIColor(int slot, int color)
+{
+	gxStopAutoStart();
+
+	if (gxSetAISlotField(m_CurrentLobby, slot, "color", color))
+	{
+		SendSettings();
+	}
+}
+// end AI
 
 void NGMP_OnlineServices_LobbyInterface::UpdateCurrentLobbyMaxCameraHeight(uint16_t maxCameraHeight)
 {
@@ -322,217 +615,230 @@ void NGMP_OnlineServices_LobbyInterface::UpdateCurrentLobbyMaxCameraHeight(uint1
 
 		SendAnnouncementMessageToCurrentLobby(strInform, true);
 
-		// reset autostart if host changes anything (because ready flag will reset too)
-		ClearAutoReadyCountdown();
-		if (TheNGMPGame && TheNGMPGame->IsCountdownStarted())
-			TheNGMPGame->StopCountdown();
+		gxStopAutoStart();
 
-		std::string strURI = std::format("{}/{}", NGMP_OnlineServicesManager::GetAPIEndpoint("Lobby"), m_CurrentLobby.lobbyID);
-		std::map<std::string, std::string> mapHeaders;
-
-		nlohmann::json j;
-		j["field"] = ELobbyUpdateField::MAX_CAMERA_HEIGHT;
-		j["max_camera_height"] = maxCameraHeight;
-		std::string strPostData = j.dump();
-
-		// convert
-		NGMP_OnlineServicesManager::GetInstance()->GetHTTPManager()->SendPOSTRequest(strURI.c_str(), EIPProtocolVersion::DONT_CARE, mapHeaders, strPostData.c_str(), [=](bool bSuccess, int statusCode, std::string strBody, HTTPRequest* pReq)
-			{
-
-			});
+		m_CurrentLobby.settings["max_cam_height"] = (int)maxCameraHeight;
+		SendSettings();
 	}
 }
 
-
 void NGMP_OnlineServices_LobbyInterface::SetJoinability(ELobbyJoinability joinabilityFlag)
 {
-    if (IsHost())
-    {
-        UnicodeString strInform(joinabilityFlag == ELobbyJoinability::LobbyJoinability_FriendsOnly ? L"The host has set the lobby joinability to friends only" : L"The host has set the lobby joinability to public");
+	if (IsHost())
+	{
+		UnicodeString strInform(joinabilityFlag == ELobbyJoinability::LobbyJoinability_FriendsOnly ? L"The host has set the lobby joinability to friends only" : L"The host has set the lobby joinability to public");
 
 		SendAnnouncementMessageToCurrentLobby(strInform, false);
 
-        std::string strURI = std::format("{}/{}", NGMP_OnlineServicesManager::GetAPIEndpoint("Lobby"), m_CurrentLobby.lobbyID);
-        std::map<std::string, std::string> mapHeaders;
-
-        nlohmann::json j;
-        j["field"] = ELobbyUpdateField::JOINABILITY;
-		j["joinability"] = (int)joinabilityFlag;
-        std::string strPostData = j.dump();
-
-        // convert
-        NGMP_OnlineServicesManager::GetInstance()->GetHTTPManager()->SendPOSTRequest(strURI.c_str(), EIPProtocolVersion::DONT_CARE, mapHeaders, strPostData.c_str(), [=](bool bSuccess, int statusCode, std::string strBody, HTTPRequest* pReq)
-            {
-
-            });
-    }
+		// GeneralsX @feature Android port 01/01/2027 Stored, not enforced: only the old service
+		// could tell a friend of the host from a stranger, and that friend graph lives in an
+		// account system this build does not have (anonymous logins, no social server). A host
+		// who sets it expects the lobby to stop advertising itself, so the field is carried with
+		// the rest of the settings and the lobby list filter is where it takes effect.
+		m_CurrentLobby.settings["joinability"] = (int)joinabilityFlag;
+		SendSettings();
+	}
 }
-
-void NGMP_OnlineServices_LobbyInterface::UpdateCurrentLobby_AIColor(int slot, int color)
-{
-	// reset autostart if host changes anything (because ready flag will reset too). This occurs on client too, but nothing happens for them
-	ClearAutoReadyCountdown();
-	if (TheNGMPGame && TheNGMPGame->IsCountdownStarted())
-		TheNGMPGame->StopCountdown();
-
-	std::string strURI = std::format("{}/{}", NGMP_OnlineServicesManager::GetAPIEndpoint("Lobby"), m_CurrentLobby.lobbyID);
-	std::map<std::string, std::string> mapHeaders;
-
-	nlohmann::json j;
-	j["field"] = ELobbyUpdateField::AI_COLOR;
-	j["slot"] = slot;
-	j["color"] = color;
-	std::string strPostData = j.dump();
-
-	// convert
-	NGMP_OnlineServicesManager::GetInstance()->GetHTTPManager()->SendPOSTRequest(strURI.c_str(), EIPProtocolVersion::DONT_CARE, mapHeaders, strPostData.c_str(), [=](bool bSuccess, int statusCode, std::string strBody, HTTPRequest* pReq)
-		{
-
-		});
-}
-// end AI
 
 void NGMP_OnlineServices_LobbyInterface::UpdateCurrentLobby_MySide(int side, int updatedStartPos)
 {
-	// reset autostart if host changes anything (because ready flag will reset too). This occurs on client too, but nothing happens for them
-	ClearAutoReadyCountdown();
-	if (TheNGMPGame && TheNGMPGame->IsCountdownStarted())
-		TheNGMPGame->StopCountdown();
+	gxStopAutoStart();
 
-	std::string strURI = std::format("{}/{}", NGMP_OnlineServicesManager::GetAPIEndpoint("Lobby"), m_CurrentLobby.lobbyID);
-	std::map<std::string, std::string> mapHeaders;
-
-	nlohmann::json j;
-	j["field"] = ELobbyUpdateField::MY_SIDE;
-	j["side"] = side;
-	j["start_pos"] = updatedStartPos;
-	std::string strPostData = j.dump();
-
-	// convert
-	NGMP_OnlineServicesManager::GetInstance()->GetHTTPManager()->SendPOSTRequest(strURI.c_str(), EIPProtocolVersion::DONT_CARE, mapHeaders, strPostData.c_str(), [=](bool bSuccess, int statusCode, std::string strBody, HTTPRequest* pReq)
-		{
-
-		});
+	nlohmann::json jsonFields;
+	jsonFields["faction"] = side;
+	jsonFields["start_pos"] = updatedStartPos;
+	SendMySlot(jsonFields);
 }
 
 void NGMP_OnlineServices_LobbyInterface::UpdateCurrentLobby_MyColor(int color)
 {
-	// reset autostart if host changes anything (because ready flag will reset too). This occurs on client too, but nothing happens for them
-	ClearAutoReadyCountdown();
-	if (TheNGMPGame && TheNGMPGame->IsCountdownStarted())
-		TheNGMPGame->StopCountdown();
+	gxStopAutoStart();
 
-	std::string strURI = std::format("{}/{}", NGMP_OnlineServicesManager::GetAPIEndpoint("Lobby"), m_CurrentLobby.lobbyID);
-	std::map<std::string, std::string> mapHeaders;
-
-	nlohmann::json j;
-	j["field"] = ELobbyUpdateField::MY_COLOR;
-	j["color"] = color;
-	std::string strPostData = j.dump();
-
-	// convert
-	NGMP_OnlineServicesManager::GetInstance()->GetHTTPManager()->SendPOSTRequest(strURI.c_str(), EIPProtocolVersion::DONT_CARE, mapHeaders, strPostData.c_str(), [=](bool bSuccess, int statusCode, std::string strBody, HTTPRequest* pReq)
-		{
-
-		});
+	nlohmann::json jsonFields;
+	jsonFields["color"] = color;
+	SendMySlot(jsonFields);
 }
 
 void NGMP_OnlineServices_LobbyInterface::UpdateCurrentLobby_MyStartPos(int startpos)
 {
-	// reset autostart if host changes anything (because ready flag will reset too). This occurs on client too, but nothing happens for them
-	ClearAutoReadyCountdown();
-	if (TheNGMPGame && TheNGMPGame->IsCountdownStarted())
-		TheNGMPGame->StopCountdown();
+	gxStopAutoStart();
 
-	std::string strURI = std::format("{}/{}", NGMP_OnlineServicesManager::GetAPIEndpoint("Lobby"), m_CurrentLobby.lobbyID);
-	std::map<std::string, std::string> mapHeaders;
-
-	nlohmann::json j;
-	j["field"] = ELobbyUpdateField::MY_START_POS;
-	j["startpos"] = startpos;
-	std::string strPostData = j.dump();
-
-	// convert
-	NGMP_OnlineServicesManager::GetInstance()->GetHTTPManager()->SendPOSTRequest(strURI.c_str(), EIPProtocolVersion::DONT_CARE, mapHeaders, strPostData.c_str(), [=](bool bSuccess, int statusCode, std::string strBody, HTTPRequest* pReq)
-		{
-
-		});
+	nlohmann::json jsonFields;
+	jsonFields["start_pos"] = startpos;
+	SendMySlot(jsonFields);
 }
 
 void NGMP_OnlineServices_LobbyInterface::UpdateCurrentLobby_MyTeam(int team)
 {
-	// reset autostart if host changes anything (because ready flag will reset too). This occurs on client too, but nothing happens for them
-	ClearAutoReadyCountdown();
-	if (TheNGMPGame && TheNGMPGame->IsCountdownStarted())
-		TheNGMPGame->StopCountdown();
+	gxStopAutoStart();
 
-	std::string strURI = std::format("{}/{}", NGMP_OnlineServicesManager::GetAPIEndpoint("Lobby"), m_CurrentLobby.lobbyID);
-	std::map<std::string, std::string> mapHeaders;
-
-	nlohmann::json j;
-	j["field"] = ELobbyUpdateField::MY_TEAM;
-	j["team"] = team;
-	std::string strPostData = j.dump();
-
-	// convert
-	NGMP_OnlineServicesManager::GetInstance()->GetHTTPManager()->SendPOSTRequest(strURI.c_str(), EIPProtocolVersion::DONT_CARE, mapHeaders, strPostData.c_str(), [=](bool bSuccess, int statusCode, std::string strBody, HTTPRequest* pReq)
-		{
-
-		});
+	nlohmann::json jsonFields;
+	jsonFields["team"] = team;
+	SendMySlot(jsonFields);
 }
 
+// GeneralsX @feature Android port 01/01/2027 The host moving a slot between open, closed and the
+// three AI difficulties. Only non-player states ever reach here: the caller in the game setup
+// menu takes the human case through UpdateCurrentLobby_KickUser first, and a seat nobody is in
+// is a settings entry rather than a row, which is why this writes the document and not a slot.
 void NGMP_OnlineServices_LobbyInterface::UpdateCurrentLobby_SetSlotState(uint16_t slotIndex, uint16_t slotState)
 {
-	std::string strURI = std::format("{}/{}", NGMP_OnlineServicesManager::GetAPIEndpoint("Lobby"), m_CurrentLobby.lobbyID);
-	std::map<std::string, std::string> mapHeaders;
+	if (slotState == SlotState::SLOT_EASY_AI || slotState == SlotState::SLOT_MED_AI || slotState == SlotState::SLOT_BRUTAL_AI)
+	{
+		gxTakeAISlot(m_CurrentLobby, (int)slotIndex, (int)slotState);
+	}
+	else
+	{
+		gxFreeAISlot(m_CurrentLobby, (int)slotIndex);
+	}
 
-	nlohmann::json j;
-	j["field"] = ELobbyUpdateField::HOST_ACTION_SET_SLOT_STATE;
-	j["slot_index"] = slotIndex;
-	j["slot_state"] = slotState;
-	std::string strPostData = j.dump();
-
-	// convert
-	NGMP_OnlineServicesManager::GetInstance()->GetHTTPManager()->SendPOSTRequest(strURI.c_str(), EIPProtocolVersion::DONT_CARE, mapHeaders, strPostData.c_str(), [=](bool bSuccess, int statusCode, std::string strBody, HTTPRequest* pReq)
-		{
-
-		});
+	SendSettings();
 }
 
 void NGMP_OnlineServices_LobbyInterface::UpdateCurrentLobby_KickUser(int64_t userID, UnicodeString name)
 {
-	std::string strURI = std::format("{}/{}", NGMP_OnlineServicesManager::GetAPIEndpoint("Lobby"), m_CurrentLobby.lobbyID);
-	std::map<std::string, std::string> mapHeaders;
+	std::string strRoomID = gxCurrentRoomID();
+	if (strRoomID.empty())
+	{
+		return;
+	}
 
-	nlohmann::json j;
-	j["field"] = ELobbyUpdateField::HOST_ACTION_KICK_USER;
-	j["userid"] = userID;
-	std::string strPostData = j.dump();
+	nlohmann::json jsonArgs;
+	jsonArgs["p_room"] = strRoomID;
+	jsonArgs["p_user_id"] = userID;
 
-	// convert
-	NGMP_OnlineServicesManager::GetInstance()->GetHTTPManager()->SendPOSTRequest(strURI.c_str(), EIPProtocolVersion::DONT_CARE, mapHeaders, strPostData.c_str(), [=](bool bSuccess, int statusCode, std::string strBody, HTTPRequest* pReq)
+	NGMP_OnlineServicesManager::PostRpc("go_kick_member", jsonArgs,
+		[name](bool bSuccess, int statusCode, nlohmann::json jsonBody)
 		{
+			if (!bSuccess)
+			{
+				gxLogFailure("Removing a player from the lobby", statusCode, jsonBody);
+				return;
+			}
+
 			UnicodeString msg;
-			msg.format(L"'%s' was kicked by the host.", name.str());;
-			SendAnnouncementMessageToCurrentLobby(msg, true);
+			msg.format(L"'%s' was kicked by the host.", name.str());
+			NGMP_OnlineServices_LobbyInterface* pLobbyInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_LobbyInterface>();
+			if (pLobbyInterface != nullptr)
+			{
+				pLobbyInterface->SendAnnouncementMessageToCurrentLobby(msg, true);
+			}
 		});
 }
 
 void NGMP_OnlineServices_LobbyInterface::UpdateCurrentLobby_ForceReady()
 {
-	std::string strURI = std::format("{}/{}", NGMP_OnlineServicesManager::GetAPIEndpoint("Lobby"), m_CurrentLobby.lobbyID);
-	std::map<std::string, std::string> mapHeaders;
+	std::string strRoomID = gxCurrentRoomID();
+	if (strRoomID.empty())
+	{
+		return;
+	}
 
-	nlohmann::json j;
-	j["field"] = ELobbyUpdateField::HOST_ACTION_FORCE_START;
-	std::string strPostData = j.dump();
+	nlohmann::json jsonArgs;
+	jsonArgs["p_room"] = strRoomID;
 
-	// convert
-	NGMP_OnlineServicesManager::GetInstance()->GetHTTPManager()->SendPOSTRequest(strURI.c_str(), EIPProtocolVersion::DONT_CARE, mapHeaders, strPostData.c_str(), [=](bool bSuccess, int statusCode, std::string strBody, HTTPRequest* pReq)
+	NGMP_OnlineServicesManager::PostRpc("go_force_ready", jsonArgs,
+		[](bool bSuccess, int statusCode, nlohmann::json jsonBody)
 		{
-			UnicodeString msg = TheGameText->fetch("GX:ForcedReady");
-			SendAnnouncementMessageToCurrentLobby(msg, true);
+			if (!bSuccess)
+			{
+				gxLogFailure("Accepting everyone for the host", statusCode, jsonBody);
+				return;
+			}
+
+			NGMP_OnlineServices_LobbyInterface* pLobbyInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_LobbyInterface>();
+			if (pLobbyInterface != nullptr)
+			{
+				UnicodeString msg = TheGameText->fetch("GX:ForcedReady");
+				pLobbyInterface->SendAnnouncementMessageToCurrentLobby(msg, true);
+			}
 		});
+}
+
+// GeneralsX @feature Android port 01/01/2027 The other half of the host pressing start. The
+// channel message is what launches everyone a tick later; this is what makes the room a match, so
+// a player whose channel dropped still starts on their next poll, and so a second press cannot
+// reopen a game that began. The database answers "not everyone is ready" and the host's screen
+// keeps the accept boxes as they are.
+void NGMP_OnlineServices_LobbyInterface::StartGame()
+{
+	std::string strRoomID = gxCurrentRoomID();
+	if (strRoomID.empty())
+	{
+		NetworkLog(ELogVerbosity::LOG_RELEASE, "[NGMP] Start refused: not in a lobby");
+		return;
+	}
+
+	nlohmann::json jsonArgs;
+	jsonArgs["p_room"] = strRoomID;
+
+	NGMP_OnlineServicesManager::PostRpc("go_start_game", jsonArgs,
+		[](bool bSuccess, int statusCode, nlohmann::json jsonBody)
+		{
+			if (!bSuccess)
+			{
+				gxLogFailure("Starting the match", statusCode, jsonBody);
+			}
+			else
+			{
+				NetworkLog(ELogVerbosity::LOG_RELEASE, "[NGMP] Match started on the server");
+			}
+		});
+}
+
+// GeneralsX @feature Android port 01/01/2027 Ready, which the old socket carried as a push. The
+// value is remembered so a poll that redraws the lobby with the state we already sent does not
+// write it a second time; the room is small and the free tier is not unlimited.
+void NGMP_OnlineServices_LobbyInterface::SetReady(bool bReady)
+{
+	const int nReady = bReady ? 1 : 0;
+	if (nReady == m_nReadySent)
+	{
+		return;
+	}
+
+	std::string strRoomID = gxCurrentRoomID();
+	if (strRoomID.empty())
+	{
+		return;
+	}
+
+	m_nReadySent = nReady;
+
+	nlohmann::json jsonArgs;
+	jsonArgs["p_room"] = strRoomID;
+	jsonArgs["p_ready"] = bReady;
+
+	NGMP_OnlineServicesManager::PostRpc("go_set_ready", jsonArgs,
+		[bReady](bool bSuccess, int statusCode, nlohmann::json jsonBody)
+		{
+			if (!bSuccess)
+			{
+				gxLogFailure("Setting ready state", statusCode, jsonBody);
+			}
+			else
+			{
+				NetworkLog(ELogVerbosity::LOG_DEBUG, "[NGMP] Ready state sent: %d", (int)bReady);
+			}
+		});
+}
+
+// GeneralsX @feature Android port 01/01/2027 The lobby lock is a settings field now, which the
+// database mirrors into its own column when the document is saved; empty means open.
+void NGMP_OnlineServices_LobbyInterface::SetLobbyPassword(std::string strPassword)
+{
+	if (!IsInLobby())
+	{
+		return;
+	}
+
+	m_CurrentLobby.settings["password"] = strPassword;
+	SendSettings();
+}
+
+void NGMP_OnlineServices_LobbyInterface::RemoveLobbyPassword()
+{
+	SetLobbyPassword(std::string());
 }
 
 void NGMP_OnlineServices_LobbyInterface::SendChatMessageToCurrentLobby(UnicodeString& strChatMsgUnicode, bool bIsAction)
@@ -571,123 +877,78 @@ void NGMP_OnlineServices_LobbyInterface::SearchForLobbies(std::function<void()> 
 	m_bSearchInProgress = true;
 	m_vecLobbies.clear();
 
-	std::string strURI = NGMP_OnlineServicesManager::GetAPIEndpoint("Lobbies");
-	std::map<std::string, std::string> mapHeaders;
+	if (onStartCallback != nullptr)
+	{
+		onStartCallback();
+	}
 
-	NGMP_OnlineServicesManager::GetInstance()->GetHTTPManager()->SendGETRequest(strURI.c_str(), EIPProtocolVersion::DONT_CARE, mapHeaders, [=](bool bSuccess, int statusCode, std::string strBody, HTTPRequest* pReq)
+	// GeneralsX @refactor Android port 01/01/2027 One RPC instead of a GET: go_list_lobbies
+	// answers with waiting rooms only, already newest-first, and with the password taken out of
+	// the settings it hands back -- the row's "passworded" flag is all a stranger gets to see.
+	//
+	// Two things the old reply carried and this one cannot: a latency per lobby and a region per
+	// player. Both were measured by a service that no longer exists, so those fields keep their
+	// defaults -- which is what the game list already showed whenever that request failed.
+	NGMP_OnlineServicesManager::PostRpc("go_list_lobbies", nlohmann::json::object(),
+		[this](bool bSuccess, int statusCode, nlohmann::json jsonBody)
 		{
-			try
+			if (!bSuccess)
 			{
-				nlohmann::json jsonObject = nlohmann::json::parse(strBody);
-
-				std::vector<int> vecLatencies;
-				std::map<int64_t, int> mapPlayerLatencies;
-
-				jsonObject["latencies"].get_to(vecLatencies);
-
-				// player latencies
-				for (const auto& playerLatencyEntryIter : jsonObject["playerlatencies"])
+				gxLogFailure("Listing open lobbies", statusCode, jsonBody);
+			}
+			else if (!jsonBody.is_array())
+			{
+				NetworkLog(ELogVerbosity::LOG_RELEASE, "[NGMP] Lobby list came back as something other than an array");
+			}
+			else
+			{
+				for (const nlohmann::json& jsonLobby : jsonBody)
 				{
-					int64_t user_id = -1;
-					int latency = -1;
+					LobbyEntry lobbyEntry;
 
-					playerLatencyEntryIter["user_id"].get_to(user_id);
-					playerLatencyEntryIter["latency"].get_to(latency);
+					lobbyEntry.lobbyID = gxInt64(jsonLobby, "lobby_id", -1);
+					lobbyEntry.room_uuid = gxStr(jsonLobby, "id");
+					lobbyEntry.code = gxStr(jsonLobby, "code");
+					lobbyEntry.state = "waiting";
+					lobbyEntry.owner = gxInt64(jsonLobby, "owner", -1);
+					lobbyEntry.passworded = gxBool(jsonLobby, "passworded", false);
 
-					if (user_id != -1 && latency != -1)
+					gxApplySettingsInto(jsonLobby, lobbyEntry);
+
+					if (jsonLobby.contains("members") && jsonLobby["members"].is_array())
 					{
-						mapPlayerLatencies[user_id] = latency;
+						for (const nlohmann::json& jsonMember : jsonLobby["members"])
+						{
+							LobbyMemberEntry memberEntry;
+							if (gxMemberRowFromJSON(jsonMember, memberEntry))
+							{
+								lobbyEntry.members.push_back(memberEntry);
+							}
+						}
 					}
-				}
 
-				int latencyIndex = 0;
-			for (const auto& lobbyEntryIter : jsonObject["lobbies"])
-			{
-				LobbyEntry lobbyEntry;
-				lobbyEntryIter["LobbyID"].get_to(lobbyEntry.lobbyID);
-				lobbyEntryIter["Owner"].get_to(lobbyEntry.owner);
-				lobbyEntryIter["Name"].get_to(lobbyEntry.name);
-				lobbyEntryIter["MapName"].get_to(lobbyEntry.map_name);
-				lobbyEntryIter["MapPath"].get_to(lobbyEntry.map_path);
-				lobbyEntryIter["IsMapOfficial"].get_to(lobbyEntry.map_official);
-				lobbyEntryIter["NumCurrentPlayers"].get_to(lobbyEntry.current_players);
-				lobbyEntryIter["MaxPlayers"].get_to(lobbyEntry.max_players);
-				lobbyEntryIter["IsVanillaTeamsOnly"].get_to(lobbyEntry.vanilla_teams);
-				lobbyEntryIter["StartingCash"].get_to(lobbyEntry.starting_cash);
-				lobbyEntryIter["IsLimitSuperweapons"].get_to(lobbyEntry.limit_superweapons);
-				lobbyEntryIter["IsTrackingStats"].get_to(lobbyEntry.track_stats);
-				lobbyEntryIter["IsPassworded"].get_to(lobbyEntry.passworded);
-				lobbyEntryIter["AllowObservers"].get_to(lobbyEntry.allow_observers);
-				lobbyEntryIter["MaximumCameraHeight"].get_to(lobbyEntry.max_cam_height);
-				lobbyEntryIter["ExeCRC"].get_to(lobbyEntry.exe_crc);
-				lobbyEntryIter["IniCRC"].get_to(lobbyEntry.ini_crc);
-				lobbyEntryIter["MatchID"].get_to(lobbyEntry.match_id);
-				lobbyEntryIter["LobbyType"].get_to(lobbyEntry.lobby_type);
-				lobbyEntryIter["Region"].get_to(lobbyEntry.region);
+					BuildDenseMembers(lobbyEntry);
 
-				// attach latency
-				if (latencyIndex < vecLatencies.size())
-				{
-					lobbyEntry.latency = vecLatencies[latencyIndex];
-				}
-				else
-				{
-					// dummy value
-					lobbyEntry.latency = 9001;
-				}
-				++latencyIndex;
-
-				// correct map path
-				if (lobbyEntry.map_official)
-				{
-					lobbyEntry.map_path = std::format("maps\\{}", lobbyEntry.map_path.c_str());
-				}
-				else
-				{
-					lobbyEntry.map_path = gxResolveCustomMapPath(lobbyEntry.map_path);
-				}
-
-				// NOTE: These fields won't be present becauase they're private properties
-				//memberEntryIter["enc_key"].get_to(strEncKey);
-
-				for (const auto& memberEntryIter : lobbyEntryIter["Members"])
-				{
-					LobbyMemberEntry memberEntry;
-
-					memberEntryIter["UserID"].get_to(memberEntry.user_id);
-					memberEntryIter["DisplayName"].get_to(memberEntry.display_name);
-					memberEntryIter["IsReady"].get_to(memberEntry.m_bIsReady);
-					memberEntryIter["SlotIndex"].get_to(memberEntry.m_SlotIndex);
-					memberEntryIter["SlotState"].get_to(memberEntry.m_SlotState);
-					memberEntryIter["Region"].get_to(memberEntry.region);
-
-					// store latency
-					if (mapPlayerLatencies.contains(memberEntry.user_id))
+					// correct map path
+					if (lobbyEntry.map_official)
 					{
-						memberEntry.latency = mapPlayerLatencies[memberEntry.user_id];
+						lobbyEntry.map_path = std::format("maps\\{}", lobbyEntry.map_path.c_str());
 					}
 					else
 					{
-						memberEntry.latency = 0;
+						lobbyEntry.map_path = gxResolveCustomMapPath(lobbyEntry.map_path);
 					}
 
-					lobbyEntry.members.push_back(memberEntry);
+					m_vecLobbies.push_back(lobbyEntry);
 				}
-
-				m_vecLobbies.push_back(lobbyEntry);
 			}
-		}
-		catch (...)
-		{
 
-		}
-
-		if (m_fnCallbackSearchForLobbiesComplete != nullptr)
-		{
-			m_fnCallbackSearchForLobbiesComplete(m_vecLobbies);
-		}
-		m_bSearchInProgress = false;
-	});
+			if (m_fnCallbackSearchForLobbiesComplete != nullptr)
+			{
+				m_fnCallbackSearchForLobbiesComplete(m_vecLobbies);
+			}
+			m_bSearchInProgress = false;
+		});
 }
 
 void NGMP_OnlineServices_LobbyInterface::ResetJoinOrder()
@@ -807,29 +1068,35 @@ void NGMP_OnlineServices_LobbyInterface::Tick()
 	}
 #endif
 
-	// TODO_NGMP: Do we still need this safety measure?
+	// GeneralsX @refactor Android port 01/01/2027 The block here used to be a five second timer
+	// around a commented-out UpdateRoomDataCache() and a note asking whether the safety measure was
+	// still needed. It was: GeneralsOnline pushed the lobby to everyone in it, so the read was only
+	// insurance against a lost push. Nothing pushes a database row now, so this is how a lobby stays
+	// true -- a short clock while the room is a lobby, a longer one once the match has begun, and a
+	// stale flag on the game list so it re-queries the way it already does when the player presses
+	// refresh.
 	if (IsInLobby())
 	{
-		int64_t currTime = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
-		if ((currTime - m_lastForceRefresh) > 5000)
-		{
-			//UpdateRoomDataCache();
-			m_lastForceRefresh = currTime;
-		}
+		PollCurrentRoom();
+	}
+	else
+	{
+		PollLobbyListDirty();
+	}
 
-		// do we have a pending start?
-		if (IsHost())
+	// do we have a pending start?
+	if (IsHost())
+	{
+		if (m_timeStartAutoReadyCountdown > 0)
 		{
-			if (m_timeStartAutoReadyCountdown > 0)
+			const int64_t currTime = gxNowMS();
+			if ((currTime - m_timeStartAutoReadyCountdown) > 30000)
 			{
-				if ((currTime - m_timeStartAutoReadyCountdown) > 30000)
-				{
-					// TODO_NGMP: Don't do this clientside...
-					UpdateCurrentLobby_ForceReady();
-					ClearAutoReadyCountdown();
-					if (TheNGMPGame && TheNGMPGame->IsCountdownStarted())
-						TheNGMPGame->StopCountdown();
-				}
+				// TODO_NGMP: Don't do this clientside...
+				UpdateCurrentLobby_ForceReady();
+				ClearAutoReadyCountdown();
+				if (TheNGMPGame && TheNGMPGame->IsCountdownStarted())
+					TheNGMPGame->StopCountdown();
 			}
 		}
 	}
@@ -858,297 +1125,485 @@ void NGMP_OnlineServices_LobbyInterface::Tick()
 	}
 }
 
+// GeneralsX @refactor Android port 01/01/2027 Ready is a column on the member row now, not a packet
+// on the socket, so the one decision this makes -- am I ready -- is written through SetReady, which
+// remembers what it last sent and stays quiet while the answer is unchanged. That is what lets the
+// game setup menu keep calling this on every refresh of the player list. The rule is the old one:
+// a host is always ready, and everybody else is ready when the game's own slot says they are
+// accepted, because the accept boxes on the screen are the thing the player is looking at.
 void NGMP_OnlineServices_LobbyInterface::ApplyLocalUserPropertiesToCurrentNetworkRoom()
 {
-	// TODO_NGMP: Better detection of this, dont update always
-	// are we ready?
-
-	std::shared_ptr<WebSocket>  pWS = NGMP_OnlineServicesManager::GetWebSocket();;
-	if (pWS != nullptr)
+	if (!IsInLobby() || TheNGMPGame == nullptr)
 	{
-		if (IsHost())
-		{
-			pWS->SendData_MarkReady(true);
-		}
-		else
-		{
-			GameSlot* pLocalSlot = TheNGMPGame->getSlot(TheNGMPGame->getLocalSlotNum());
+		return;
+	}
 
-			if (pLocalSlot != nullptr)
+	if (IsHost())
+	{
+		SetReady(true);
+		return;
+	}
+
+	GameSlot* pLocalSlot = TheNGMPGame->getSlot(TheNGMPGame->getLocalSlotNum());
+	if (pLocalSlot != nullptr)
+	{
+		SetReady(pLocalSlot->isAccepted());
+	}
+}
+
+// GeneralsX @feature Android port 01/01/2027 The room's member rows are the people in it, which
+// is exactly what a database row can be. AI seats are not, so they live in the settings document
+// instead, and the game needs the two merged: NGMPGame::UpdateSlotsFromCurrentLobby walks slot
+// index 0..MAX_SLOTS and reads one entry per index, so anything short of a full vector makes it
+// show the wrong name on the wrong seat.
+void NGMP_OnlineServices_LobbyInterface::BuildDenseMembers(LobbyEntry& lobbyEntry)
+{
+	std::vector<LobbyMemberEntry> vecHumans;
+	vecHumans.swap(lobbyEntry.members);
+
+	std::vector<LobbyMemberEntry> vecDense(MAX_SLOTS);
+	for (Int i = 0; i < MAX_SLOTS; ++i)
+	{
+		vecDense[i].user_id = -1;
+		vecDense[i].m_SlotIndex = (uint16_t)i;
+		vecDense[i].m_SlotState = SlotState::SLOT_OPEN;
+	}
+
+	Int nAICount = 0;
+	for (const nlohmann::json& jsonSeat : gxAISlots(lobbyEntry))
+	{
+		const Int nSlot = gxInt(jsonSeat, "slot", -1);
+		const Int nState = gxInt(jsonSeat, "slot_state", 0);
+		if (nSlot < 0 || nSlot >= MAX_SLOTS)
+			continue;
+		if (nState != SlotState::SLOT_EASY_AI && nState != SlotState::SLOT_MED_AI && nState != SlotState::SLOT_BRUTAL_AI)
+			continue;
+
+		LobbyMemberEntry& seat = vecDense[nSlot];
+		seat.user_id = -1;
+		seat.display_name.clear();
+		seat.m_SlotIndex = (uint16_t)nSlot;
+		seat.m_SlotState = (uint16_t)nState;
+		seat.m_bIsReady = true;
+		seat.has_map = true;
+		seat.side = gxInt(jsonSeat, "faction", -1);
+		seat.color = gxInt(jsonSeat, "color", -1);
+		seat.team = gxInt(jsonSeat, "team", -1);
+		seat.startpos = gxInt(jsonSeat, "start_pos", -1);
+		++nAICount;
+	}
+
+	for (const LobbyMemberEntry& human : vecHumans)
+	{
+		const Int nSlot = (Int)human.m_SlotIndex;
+		if (nSlot < 0 || nSlot >= MAX_SLOTS)
+			continue;
+
+		// A person who arrives in a seat the host had given an AI takes it: the database hands out
+		// slots without reading the settings document, and the alternative is two players on one
+		// start position. The host writes the seat back off, in ApplyRoomState.
+		if (vecDense[nSlot].m_SlotState != SlotState::SLOT_OPEN && vecDense[nSlot].m_SlotState != SlotState::SLOT_CLOSED)
+			--nAICount;
+
+		vecDense[nSlot] = human;
+	}
+
+	lobbyEntry.members = std::move(vecDense);
+
+	// GeneralsX @feature Android port 01/01/2027 Players shown against the cap counts everyone in
+	// a seat, not only the humans. A lobby the host filled with three bots is finished as far as a
+	// joiner is concerned -- the server would happily seat a fourth person, since it has no idea
+	// the seats are taken, and the only thing that would come of it is a game nobody can start.
+	lobbyEntry.current_players = (Int)vecHumans.size() + nAICount;
+}
+
+// GeneralsX @feature Android port 01/01/2027 One room state -- from go__room_state, or handed back
+// by any mutation that returns it -- into the lobby this client holds. Returns false when the
+// room is not ours any more, which it has already left by then.
+bool NGMP_OnlineServices_LobbyInterface::ApplyRoomState(const nlohmann::json& jsonRoom)
+{
+	if (!jsonRoom.is_object() || TheNGMPGame == nullptr)
+	{
+		return false;
+	}
+
+	LobbyEntry lobbyEntry;
+	lobbyEntry.lobbyID = gxInt64(jsonRoom, "lobby_id", -1);
+	lobbyEntry.room_uuid = gxStr(jsonRoom, "id");
+	lobbyEntry.code = gxStr(jsonRoom, "code");
+	lobbyEntry.state = gxStr(jsonRoom, "state", "waiting");
+	lobbyEntry.owner = gxInt64(jsonRoom, "host_user_id", -1);
+
+	gxApplySettingsInto(jsonRoom, lobbyEntry);
+
+	if (jsonRoom.contains("members") && jsonRoom["members"].is_array())
+	{
+		for (const nlohmann::json& jsonMember : jsonRoom["members"])
+		{
+			LobbyMemberEntry memberEntry;
+			if (gxMemberRowFromJSON(jsonMember, memberEntry))
 			{
-				pWS->SendData_MarkReady(pLocalSlot->isAccepted());
+				lobbyEntry.members.push_back(memberEntry);
 			}
 		}
 	}
+
+	BuildDenseMembers(lobbyEntry);
+
+	// correct map path
+	if (lobbyEntry.map_official)
+	{
+		lobbyEntry.map_path = std::format("maps\\{}", lobbyEntry.map_path.c_str());
+	}
+	else
+	{
+		lobbyEntry.map_path = gxResolveCustomMapPath(lobbyEntry.map_path);
+	}
+
+	if (lobbyEntry.lobby_type == ELobbyType::QuickMatch)
+	{
+		TheNGMPGame->markGameAsQM();
+	}
+
+	// store, we'll need it later and the lobby object is gone once we leave
+	m_CurrentMatchID = lobbyEntry.match_id;
+
+	// did the map change? cache that we need to reset and transmit our map ownership
+	bool bNeedsHasMapUpdate = strcasecmp(lobbyEntry.map_path.c_str(), TheNGMPGame->getMap().str()) != 0;
+
+	NGMP_OnlineServices_AuthInterface* pAuthInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_AuthInterface>();
+	const int64_t myUserID = pAuthInterface == nullptr ? -1 : pAuthInterface->GetUserID();
+	const bool bIAmHost = myUserID != -1 && lobbyEntry.owner == myUserID;
+
+	// GeneralsX @feature Android port 01/01/2027 The durable half of the host pressing start. The
+	// channel push is what launches everyone a tick later; this is what launches a player who was
+	// not on the channel when it happened. Guarded by m_bStartObserved so one start is one start,
+	// however many reads arrive after it -- and asked for at each exit, because a match can begin
+	// while this client is already sitting in the game it started.
+	auto observeStart = [&lobbyEntry, this]()
+	{
+		if (lobbyEntry.state != "ingame" || m_bStartObserved)
+			return;
+
+		m_bStartObserved = true;
+		if (m_callbackStartGamePacket != nullptr)
+		{
+			m_callbackStartGamePacket();
+		}
+	};
+
+	// dont let the database be authoritative during gameplay over the play list -- the game host
+	// handles connections at this point. Everything else still applies, because match_id and the
+	// room's state are exactly what a player whose channel hiccupped needs in order to start.
+	if (TheNGMPGame->isGameInProgress() && !TheGameLogic->isLoadingMap())
+	{
+		lobbyEntry.members = m_CurrentLobby.members;
+		lobbyEntry.current_players = m_CurrentLobby.current_players;
+		m_CurrentLobby = lobbyEntry;
+
+		observeStart();
+		return true;
+	}
+
+	bool bWasMemberBefore = false;
+	for (const LobbyMemberEntry& currentMember : m_CurrentLobby.members)
+	{
+		if (currentMember.IsHuman() && currentMember.user_id == myUserID)
+		{
+			bWasMemberBefore = true;
+			break;
+		}
+	}
+
+	bool bAmMemberNow = false;
+	for (const LobbyMemberEntry& memberEntry : lobbyEntry.members)
+	{
+		if (!memberEntry.IsHuman())
+			continue;
+
+		if (memberEntry.user_id == myUserID)
+			bAmMemberNow = true;
+
+		// did anyone's map ownership change, and are they now without it?
+		bool bKnown = false;
+		bool bOldHadMap = false;
+		for (const LobbyMemberEntry& currentMember : m_CurrentLobby.members)
+		{
+			if (currentMember.IsHuman() && currentMember.user_id == memberEntry.user_id)
+			{
+				bKnown = true;
+				bOldHadMap = currentMember.has_map;
+				break;
+			}
+		}
+
+		if ((!bKnown || bOldHadMap != memberEntry.has_map) && !memberEntry.has_map && m_cbPlayerDoesntHaveMap != nullptr)
+		{
+			m_cbPlayerDoesntHaveMap(memberEntry);
+		}
+	}
+
+	if (bWasMemberBefore && !bAmMemberNow)
+	{
+		NetworkLog(ELogVerbosity::LOG_RELEASE, "[NGMP] We were kicked from the lobby...");
+		LeaveCurrentLobby();
+		OnKickedFromLobby();
+		return false;
+	}
+
+	// GeneralsX @feature Android port 01/01/2027 A room that is closed is a room nobody is in:
+	// the host left, or someone closed it, and the seat this player held is gone with it. The
+	// game setup menu already turns this flag into "the host has left" and a trip back to the
+	// lobby list, which is exactly what the old service's 404 on a lobby read did.
+	if (lobbyEntry.state == "closed")
+	{
+		NetworkLog(ELogVerbosity::LOG_RELEASE, "[NGMP] The lobby we were in has been closed");
+		m_bPendingHostHasLeft = true;
+		LeaveCurrentLobby();
+		return false;
+	}
+
+	// did the host change?
+	if (lobbyEntry.owner != m_CurrentLobby.owner && m_CurrentLobby.lobbyID != -1)
+	{
+		if (lobbyEntry.lobby_type != ELobbyType::QuickMatch)
+		{
+			m_bHostMigrated = true;
+		}
+	}
+
+	// stop countdown if the seat count actually dropped and we're the host
+	if (bIAmHost && TheNGMPGame->IsCountdownStarted() && lobbyEntry.current_players < m_CurrentLobby.current_players)
+	{
+		TheNGMPGame->StopCountdown();
+	}
+
+	// store
+	m_CurrentLobby = lobbyEntry;
+	RecordJoinOrder(lobbyEntry.members);
+
+	// GeneralsX @feature Android port 01/01/2027 The realtime channel is the room, so it follows
+	// the room: a join names the channel, and the only way onto another one is through a lobby
+	// list, which has already left this one. JoinRoomChannel does nothing when this channel is
+	// already open or on its way, so a poll -- which is most of these calls -- costs nothing.
+	std::shared_ptr<WebSocket> pWS = NGMP_OnlineServicesManager::GetWebSocket();
+	if (pWS != nullptr && !m_CurrentLobby.room_uuid.empty())
+	{
+		pWS->JoinRoomChannel(m_CurrentLobby.room_uuid);
+	}
+
+	// The host's client is the one that can write settings, so it is the one that clears a seat a
+	// person has moved into. One write; every other player's board follows on their next read.
+	if (bIAmHost)
+	{
+		bool bSeatFreed = false;
+		for (const LobbyMemberEntry& memberEntry : m_CurrentLobby.members)
+		{
+			if (!memberEntry.IsHuman())
+				continue;
+
+			if (gxAISlotHeld(m_CurrentLobby, (Int)memberEntry.m_SlotIndex))
+			{
+				gxFreeAISlot(m_CurrentLobby, (Int)memberEntry.m_SlotIndex);
+				bSeatFreed = true;
+			}
+		}
+
+		if (bSeatFreed)
+		{
+			SendSettings();
+		}
+	}
+
+	// inform game instance too
+	TheNGMPGame->SyncWithLobby(m_CurrentLobby);
+	TheNGMPGame->UpdateSlotsFromCurrentLobby();
+
+	if (bNeedsHasMapUpdate)
+	{
+		UpdateCurrentLobby_HasMap();
+	}
+
+	// GeneralsX @feature Android port 01/01/2027 The lobby menu's player list reads the rooms
+	// interface, which has no roster of its own any more: the lobby is the only group a player is
+	// ever in. AIs stay out of it -- that list is a list of people, keyed by account.
+	NGMP_OnlineServices_RoomsInterface* pRoomsInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_RoomsInterface>();
+	if (pRoomsInterface != nullptr)
+	{
+		std::unordered_map<uint64_t, NetworkRoomMember> mapRoster;
+		for (const LobbyMemberEntry& memberEntry : m_CurrentLobby.members)
+		{
+			if (!memberEntry.IsHuman())
+				continue;
+
+			NetworkRoomMember roomMember;
+			roomMember.user_id = memberEntry.user_id;
+			roomMember.display_name = memberEntry.display_name;
+			roomMember.m_bIsReady = memberEntry.m_bIsReady;
+			roomMember.m_bIsHost = memberEntry.user_id == m_CurrentLobby.owner;
+			roomMember.m_connectionState = memberEntry.m_connectionState;
+			mapRoster[(uint64_t)memberEntry.user_id] = roomMember;
+		}
+
+		pRoomsInterface->OnRosterUpdated(mapRoster);
+	}
+
+	if (m_RosterNeedsRefreshCallback != nullptr)
+	{
+		m_RosterNeedsRefreshCallback();
+	}
+
+	observeStart();
+
+	return true;
 }
 
 // GeneralsX @bugfix Android port 07/11/2026 - sync with upstream: callback now reports success/failure
+// GeneralsX @refactor Android port 01/01/2027 This used to GET the lobby from GeneralsOnline and
+// parse the answer the service chose to give. It is now go_get_room on the room's uuid, and the
+// parsing lives in ApplyRoomState so a mutation that hands back the same room state can use it.
 void NGMP_OnlineServices_LobbyInterface::UpdateRoomDataCache(std::function<void(bool)> fnCallback)
 {
 	// refresh lobby
-	if (m_CurrentLobby.lobbyID != -1 && TheNGMPGame != nullptr)
+	if (m_CurrentLobby.lobbyID == -1 || TheNGMPGame == nullptr)
 	{
-		std::string strURI = std::format("{}/{}", NGMP_OnlineServicesManager::GetAPIEndpoint("Lobby"), m_CurrentLobby.lobbyID);
-		std::map<std::string, std::string> mapHeaders;
-
-		NGMP_OnlineServicesManager::GetInstance()->GetHTTPManager()->SendGETRequest(strURI.c_str(), EIPProtocolVersion::DONT_CARE, mapHeaders, [=](bool bSuccess, int statusCode, std::string strBody, HTTPRequest* pReq)
+		if (fnCallback != nullptr)
 		{
-			// safety, lobby could've been torn down by the time we get our response
-				if (m_CurrentLobby.lobbyID != -1 && TheNGMPGame != nullptr)
-				{
-					// TODO_NGMP: Error handling
-					try
-					{
-						if (statusCode == 404) // lobby destroyed, just leave
-						{
-							m_bPendingHostHasLeft = true;
-							// error msg
-
-							// TODO_NGMP: We still want to do this, but we need to send back that it failed and back out, proceeding to lobby crashes because mesh wasn't created
-							if (fnCallback != nullptr)
-							{
-								//fnCallback(false);
-							}
-
-							// GeneralsX @bugfix Android port 02/10/2026 The match runs on this lobby's
-							// mesh: a 404 mid-match must not tear its connections down. Upstream ed8ce9f0a.
-							if (TheNGMPGame != nullptr && TheNGMPGame->isGameInProgress())
-							{
-								NetworkLog(ELogVerbosity::LOG_RELEASE, "[NGMP] Lobby lookup returned 404 during a match, keeping the match running");
-								return;
-							}
-
-							LeaveCurrentLobby();
-							return;
-						}
-
-						nlohmann::json jsonObjectRoot = nlohmann::json::parse(strBody);
-
-						NetworkLog(ELogVerbosity::LOG_DEBUG, "LOBBY JSON");
-						NetworkLog(ELogVerbosity::LOG_DEBUG, "%s", strBody.c_str());
-
-						auto lobbyEntryIter = jsonObjectRoot["lobby"];
-
-						LobbyEntry lobbyEntry;
-						lobbyEntryIter["LobbyID"].get_to(lobbyEntry.lobbyID);
-						lobbyEntryIter["Owner"].get_to(lobbyEntry.owner);
-						lobbyEntryIter["Name"].get_to(lobbyEntry.name);
-						lobbyEntryIter["MapName"].get_to(lobbyEntry.map_name);
-						lobbyEntryIter["MapPath"].get_to(lobbyEntry.map_path);
-						lobbyEntryIter["IsMapOfficial"].get_to(lobbyEntry.map_official);
-						lobbyEntryIter["NumCurrentPlayers"].get_to(lobbyEntry.current_players);
-						lobbyEntryIter["MaxPlayers"].get_to(lobbyEntry.max_players);
-						lobbyEntryIter["IsVanillaTeamsOnly"].get_to(lobbyEntry.vanilla_teams);
-						lobbyEntryIter["RNGSeed"].get_to(lobbyEntry.rng_seed);
-						lobbyEntryIter["StartingCash"].get_to(lobbyEntry.starting_cash);
-						lobbyEntryIter["IsLimitSuperweapons"].get_to(lobbyEntry.limit_superweapons);
-						lobbyEntryIter["IsTrackingStats"].get_to(lobbyEntry.track_stats);
-						lobbyEntryIter["IsPassworded"].get_to(lobbyEntry.passworded);
-						lobbyEntryIter["AllowObservers"].get_to(lobbyEntry.allow_observers);
-						lobbyEntryIter["MaximumCameraHeight"].get_to(lobbyEntry.max_cam_height);
-						lobbyEntryIter["ExeCRC"].get_to(lobbyEntry.exe_crc);
-						lobbyEntryIter["IniCRC"].get_to(lobbyEntry.ini_crc);
-						lobbyEntryIter["MatchID"].get_to(lobbyEntry.match_id);
-						lobbyEntryIter["LobbyType"].get_to(lobbyEntry.lobby_type);
-						lobbyEntryIter["Region"].get_to(lobbyEntry.region);
-
-						if (lobbyEntry.lobby_type == ELobbyType::QuickMatch)
-						{
-							TheNGMPGame->markGameAsQM();
-						}
-
-						// store, we'll need it later and lobby obj gets destroyed on leave
-						m_CurrentMatchID = lobbyEntry.match_id;
-
-						// correct map path
-						if (lobbyEntry.map_official)
-						{
-							lobbyEntry.map_path = std::format("maps\\{}", lobbyEntry.map_path.c_str());
-						}
-						else
-						{
-							lobbyEntry.map_path = gxResolveCustomMapPath(lobbyEntry.map_path);
-						}
-
-						// did the map change? cache that we need to reset and transmit our ready state
-						bool bNeedsHasMapUpdate = false;
-						if (strcasecmp(lobbyEntry.map_path.c_str(), TheNGMPGame->getMap().str()) != 0)
-						{
-							bNeedsHasMapUpdate = true;
-						}
-
-						// dont let the service be authoritative during gameplay over play list, the game host handles connections at this point
-						// we do care about everything else up until members list though, because we need things like matchID which is determined as the game transitions to in progress
-						// GeneralsX @bugfix Android port 10/07/2026 GameLogic::IsLoadScreenActive()
-						// doesn't exist in our tree; isLoadingMap() is the closest existing
-						// accessor for "we're mid-transition into a match".
-						if (TheNGMPGame->isGameInProgress() && !TheGameLogic->isLoadingMap())
-						{
-							NetworkLog(ELogVerbosity::LOG_RELEASE, "Ignoring lobby members update request during gameplay.");
-
-							// retain the old members list
-							lobbyEntry.members = m_CurrentLobby.members;
-
-							// still store the lobby though
-							m_CurrentLobby = lobbyEntry;
-						}
-						else
-						{
-							bool bFoundSelfInOld = false;
-							bool bFoundSelfInNew = false;
-							NGMP_OnlineServices_AuthInterface* pAuthInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_AuthInterface>();
-							int64_t myUserID = pAuthInterface == nullptr ? -1 : pAuthInterface->GetUserID();
-
-							// check for user in old lobby data
-							for (LobbyMemberEntry& currentMember : m_CurrentLobby.members)
-							{
-								if (currentMember.IsHuman())
-								{
-									// detect local kick
-									if (currentMember.user_id == myUserID)
-									{
-										bFoundSelfInOld = true;
-										break;
-									}
-								}
-							}
-
-							for (const auto& memberEntryIter : lobbyEntryIter["Members"])
-							{
-								LobbyMemberEntry memberEntry;
-
-								memberEntryIter["UserID"].get_to(memberEntry.user_id);
-								memberEntryIter["DisplayName"].get_to(memberEntry.display_name);
-								memberEntryIter["IsReady"].get_to(memberEntry.m_bIsReady);
-								memberEntryIter["Port"].get_to(memberEntry.preferredPort);
-								memberEntryIter["Side"].get_to(memberEntry.side);
-								memberEntryIter["Color"].get_to(memberEntry.color);
-								memberEntryIter["Team"].get_to(memberEntry.team);
-								memberEntryIter["StartingPosition"].get_to(memberEntry.startpos);
-								memberEntryIter["HasMap"].get_to(memberEntry.has_map);
-								memberEntryIter["SlotState"].get_to(memberEntry.m_SlotState);
-								memberEntryIter["SlotIndex"].get_to(memberEntry.m_SlotIndex);
-								memberEntryIter["Region"].get_to(memberEntry.region);
-
-								lobbyEntry.members.push_back(memberEntry);
-
-								// TODO_NGMP: Much more robust system here
-								// TODO_NGMP: If we lose connection to someone in the mesh, who is STILL in otehrs mesh, we need to disconnect or retry
-								// TODO_NGMP: handle failure to connect to some users
-
-								bool bMapOwnershipStateChanged = true;
-								for (LobbyMemberEntry& currentMember : m_CurrentLobby.members)
-								{
-									if (memberEntry.IsHuman())
-									{
-										// detect local kick
-										if (memberEntry.user_id == myUserID)
-										{
-											bFoundSelfInNew = true;
-										}
-
-										if (currentMember.user_id == memberEntry.user_id)
-										{
-											// check if the map state changes
-											if (currentMember.has_map == memberEntry.has_map)
-											{
-												bMapOwnershipStateChanged = false;
-											}
-
-											break;
-										}
-									}
-								}
-
-								if (bMapOwnershipStateChanged)
-								{
-									// changed and the person no longer has the map
-									if (!memberEntry.has_map)
-									{
-										if (m_cbPlayerDoesntHaveMap != nullptr)
-										{
-											m_cbPlayerDoesntHaveMap(memberEntry);
-										}
-									}
-								}
-							}
-
-
-							if (bFoundSelfInOld && !bFoundSelfInNew)
-							{
-								NetworkLog(ELogVerbosity::LOG_RELEASE, "We were kicked from the lobby...");
-								OnKickedFromLobby();
-							}
-
-							// did the host change?
-							if (lobbyEntry.owner != m_CurrentLobby.owner)
-							{
-								// no host migration in QM since it doesn't even have a lobby
-								if (lobbyEntry.lobby_type != ELobbyType::QuickMatch)
-								{
-									m_bHostMigrated = true;
-								}
-							}
-
-							// stop countdown if player count actually decreased and we're the host
-							if (IsHost()
-								&& TheNGMPGame != nullptr
-								&& TheNGMPGame->IsCountdownStarted()
-								&& lobbyEntry.current_players < m_CurrentLobby.current_players)
-							{
-								TheNGMPGame->StopCountdown();
-							}
-
-							// store
-							m_CurrentLobby = lobbyEntry;
-							RecordJoinOrder(lobbyEntry.members);
-
-							// inform game instance too
-							if (TheNGMPGame != nullptr)
-							{
-								TheNGMPGame->SyncWithLobby(m_CurrentLobby);
-								TheNGMPGame->UpdateSlotsFromCurrentLobby();
-
-								if (bNeedsHasMapUpdate)
-								{
-									UpdateCurrentLobby_HasMap();
-								}
-
-								if (m_RosterNeedsRefreshCallback != nullptr)
-								{
-									m_RosterNeedsRefreshCallback();
-								}
-							}
-						}
-
-						if (fnCallback != nullptr)
-						{
-							fnCallback(true);
-						}
-					}
-					catch (...)
-					{
-						// TODO_NGMP: We still want to do this, but we need to send back that it failed and back out, proceeding to lobby crashes because mesh wasn't created
-						if (fnCallback != nullptr)
-						{
-							//fnCallback(false);
-						}
-					}
-				}
-				else
-				{
-					// TODO_NGMP: We still want to do this, but we need to send back that it failed and back out, proceeding to lobby crashes because mesh wasn't created
-					if (fnCallback != nullptr)
-					{
-						//fnCallback(false);
-					}
-				}
-		});
+			fnCallback(false);
+		}
+		return;
 	}
 
-	return;
+	const std::string strRoomID = m_CurrentLobby.room_uuid;
+	if (strRoomID.empty())
+	{
+		if (fnCallback != nullptr)
+		{
+			fnCallback(false);
+		}
+		return;
+	}
+
+	const int64_t nLobbyID = m_CurrentLobby.lobbyID;
+
+	nlohmann::json jsonArgs;
+	jsonArgs["p_room"] = strRoomID;
+
+	NGMP_OnlineServicesManager::PostRpc("go_get_room", jsonArgs,
+		[this, nLobbyID, fnCallback](bool bSuccess, int statusCode, nlohmann::json jsonBody)
+		{
+			// safety, the lobby could have been torn down by the time the answer arrives
+			if (!IsInLobby() || m_CurrentLobby.lobbyID != nLobbyID || TheNGMPGame == nullptr)
+			{
+				if (fnCallback != nullptr)
+				{
+					fnCallback(false);
+				}
+				return;
+			}
+
+			if (!bSuccess)
+			{
+				gxLogFailure("Reading the lobby", statusCode, jsonBody);
+				if (fnCallback != nullptr)
+				{
+					fnCallback(false);
+				}
+				return;
+			}
+
+			if (fnCallback != nullptr)
+			{
+				fnCallback(ApplyRoomState(jsonBody));
+			}
+		});
 }
 
+// GeneralsX @feature Android port 01/01/2027 The lobby reads itself, on a clock, because a
+// Supabase channel relays what is broadcast on it and holds no state: a seat that changed while
+// this player's socket was renegotiating is only ever seen by asking. While the room is a lobby
+// the question goes out every 1.2 s, which is shorter than the host's start countdown and long
+// enough that four players cost a fraction of the free tier's requests; once the match has begun
+// it settles to five seconds, where its job is to catch the one player who never got the push.
+void NGMP_OnlineServices_LobbyInterface::PollCurrentRoom(void)
+{
+	if (m_bRoomPollInFlight)
+	{
+		return;
+	}
+
+	const int64_t nNow = gxNowMS();
+	if (nNow < m_nextRoomPollTime)
+	{
+		return;
+	}
+
+	m_nextRoomPollTime = nNow + (m_CurrentLobby.state == "ingame" ? 5000 : 1200);
+	m_bRoomPollInFlight = true;
+
+	nlohmann::json jsonArgs;
+	jsonArgs["p_room"] = m_CurrentLobby.room_uuid;
+
+	NGMP_OnlineServicesManager::PostRpc("go_get_room", jsonArgs,
+		[this](bool bSuccess, int statusCode, nlohmann::json jsonBody)
+		{
+			m_bRoomPollInFlight = false;
+
+			if (!bSuccess)
+			{
+				// GeneralsX @feature Android port 01/01/2027 Two different things look the same from
+				// here: the room is gone, and the network blinked. PostgREST turns the database's
+				// own raise_exception into HTTP 400 carrying the text, and only that text tells
+				// them apart -- go_get_room has no membership row to read for a room that closed,
+				// so it answers the same way whether this player was kicked or the lobby vanished.
+				// Anything else is retried on the next tick, because the alternative to retrying
+				// is throwing a player out of a game over a dropped packet.
+				if (gxRpcSays(jsonBody, "not a member"))
+				{
+					NetworkLog(ELogVerbosity::LOG_RELEASE, "[NGMP] Lobby poll says this room is no longer ours, leaving");
+					if (IsInLobby())
+					{
+						LeaveCurrentLobby();
+					}
+					return;
+				}
+
+				gxLogFailure("Polling the lobby", statusCode, jsonBody);
+				return;
+			}
+
+			if (IsInLobby())
+			{
+				ApplyRoomState(jsonBody);
+			}
+		});
+}
+
+// GeneralsX @feature Android port 01/01/2027 The game list used to be pushed whenever any lobby
+// opened, closed or filled a seat. Nothing pushes that now, so the list is simply marked stale on
+// a timer and the lobby menu rebuilds it the way it already does when the player hits refresh.
+void NGMP_OnlineServices_LobbyInterface::PollLobbyListDirty(void)
+{
+	const int64_t nNow = gxNowMS();
+	if (nNow < m_nextListStaleTime)
+	{
+		return;
+	}
+
+	m_nextListStaleTime = nNow + 5000;
+	SetLobbyListDirty();
+}
+
+// GeneralsX @refactor Android port 01/01/2027 Joining is one call now. go_join_room_by_id hands out
+// the seat and answers with the whole room state, so the extra read the old path made after a
+// successful join -- "TODO_NGMP: dont do extra get here, just return it in the put" -- is gone:
+// ApplyRoomState consumes the reply directly, and the joiner's own seat is in it.
+//
+// What the room refuses, it refuses in words. The old service said 401 for a wrong password, 406
+// for a full lobby, 404 for one that had closed, and PostgREST turns each raise_exception here into
+// HTTP 400 carrying the text, so the three verdicts the player can act on are read off the message.
+// A refusal that matches none of them stays the generic failure and the log carries what the room
+// actually answered, which is the whole point of the log line.
 void NGMP_OnlineServices_LobbyInterface::JoinLobby(LobbyEntry lobbyInfo, std::string strPassword)
 {
 	if (m_bAttemptingToJoinLobby)
@@ -1161,295 +1616,165 @@ void NGMP_OnlineServices_LobbyInterface::JoinLobby(LobbyEntry lobbyInfo, std::st
 	m_CurrentLobby = LobbyEntry();
 	ResetJoinOrder();
 
-	NGMP_OnlineServicesManager::GetInstance()->GetAndParseServiceConfig([=]()
+	// GeneralsX @feature Android port 01/01/2027 The version gate used to be the service's: it
+	// compared the host's exe_crc/ini_crc against the joiner's and answered 417. Nothing here can
+	// open a game executable, so the same two numbers the lobby list carried are compared on this
+	// machine and reported through the result the menu already shows for 417. A lobby whose host
+	// never published them (crc 0) is not gated, exactly as a lobby from a build that predates the
+	// check was not.
+	//
+	// The numbers are not secret and not a defence -- they are a version stamp, and the reason the
+	// check exists is that a mismatched pair desyncs on the first frame, which looks nothing like a
+	// version problem to the two players involved.
+	if (lobbyInfo.exe_crc != 0 && lobbyInfo.ini_crc != 0 &&
+		(lobbyInfo.exe_crc != TheGlobalData->m_exeCRC || lobbyInfo.ini_crc != TheGlobalData->m_iniCRC))
+	{
+		NetworkLog(ELogVerbosity::LOG_RELEASE, "[NGMP] Failed to join lobby: Anticheat mismatch (host exe_crc=%u ini_crc=%u, local exe_crc=%u ini_crc=%u)",
+			lobbyInfo.exe_crc, lobbyInfo.ini_crc, TheGlobalData->m_exeCRC, TheGlobalData->m_iniCRC);
+
+		m_bAttemptingToJoinLobby = false;
+		if (m_callbackJoinedLobby != nullptr)
 		{
-			std::string strURI = std::format("{}/{}", NGMP_OnlineServicesManager::GetAPIEndpoint("Lobby"), lobbyInfo.lobbyID);
-			std::map<std::string, std::string> mapHeaders;
+			m_callbackJoinedLobby(EJoinLobbyResult::JoinLobbyResult_AnticheatMismatch);
+		}
+		return;
+	}
 
-			NetworkLog(ELogVerbosity::LOG_RELEASE, "[NGMP] Joining lobby with id %d", lobbyInfo.lobbyID);
-
-			bool bHasMap = TheMapCache->findMap(AsciiString(lobbyInfo.map_path.c_str()));
-
-			nlohmann::json j;
-
-			// TODO_NGMP: Remove this and just hardcode it or provide from service
-			j["preferred_port"] = 0;
-
-			// GeneralsX @bugfix Android port 13/09/2026 Upstream's JoinLobby sends
-			// this and ours did not -- the only difference left between the two
-			// requests. CreateLobby here has always sent it (and creating a lobby
-			// works), so this is an omission on the join path rather than a
-			// decision. On this platform the plugin is a stub and the value is 0,
-			// which is what every lobby in a live list reports anyway; the point is
-			// that the field is present, not what it holds.
-			j["anticheat_id"] = AnticheatPlugInterface::GetAnticheatIdentifier();
-
-			j["has_map"] = bHasMap;
-
-			if (!strPassword.empty())
-			{
-				j["password"] = strPassword.c_str();
-			}
-
-			std::string strPostData = j.dump();
-
-			// create our mesh
-			//
-			// GeneralsX @bugfix Android port 13/09/2026 Built HERE, before the
-			// request below, and that ordering is load-bearing -- an earlier
-			// attempt to defer it until the TURN credentials had arrived broke
-			// joining outright.
-			//
-			// The service pushes NETWORK_CONNECTION_START_SIGNALLING over the
-			// WebSocket as soon as the join is registered, and on a real device
-			// that push arrives ~78 ms BEFORE the client's own HTTP response
-			// callback. The handler drops it when there is no mesh yet
-			// (OnlineServices_RoomsInterface.cpp, "Network mesh is null"), so the
-			// joiner never starts signalling, never opens an outbound connection,
-			// and then cannot accept the host's inbound one either: the accept
-			// path matches the incoming handle against m_mapConnections, finds
-			// nothing, and falls through in silence.
-			//
-			// The retry cannot save it, because the player with the higher user id
-			// is the one responsible for re-requesting signalling and that code
-			// sits behind the same lookup that just failed. Both sides then wait
-			// for each other until the connection times out.
-			//
-			// Upstream builds the mesh here too, with TURN credentials that are
-			// equally empty at this point -- it reads them from the response that
-			// has not arrived yet, exactly as we do. Empty relay credentials on
-			// the joining side are therefore the normal state of affairs and not
-			// worth reordering anything for.
+	// GeneralsX @bugfix Android port 13/09/2026 The mesh is built HERE, before the request, and that
+	// ordering is load-bearing: the signalling notice reaches the WebSocket handler while this
+	// request is still in flight, and a handler with no mesh drops it (OnlineServices_RoomsInterface,
+	// "Network mesh is null"). The joiner then never starts signalling, cannot accept the host's
+	// inbound connection either, and both sides wait for each other until the connection times out.
 #if defined(GENERALS_ONLINE_ENABLE_P2P_TRANSPORT)
-			if (m_pLobbyMesh == nullptr)
-			{
-				m_pLobbyMesh = new NetworkMesh();
-			}
-			// GeneralsX @bugfix Android port 02/10/2026 ...but not equally harmless: without them
-			// no connection of this player ever had a relay (issue #31). The mesh holds its
-			// signalling until the response below hands it the credentials.
-			m_pLobbyMesh->AwaitTurnCredentials();
+	if (m_pLobbyMesh == nullptr)
+	{
+		m_pLobbyMesh = new NetworkMesh();
+	}
+
+	// GeneralsX @feature Android port 01/01/2027 AwaitTurnCredentials() is deliberately not called.
+	// It exists so a mesh can wait out the few hundred milliseconds between the join request and the
+	// join response that carried relay credentials, and this backend issues none: holding signalling
+	// for credentials that will never come would only add that wait's timeout (5 s) to every join.
+	// The mesh goes out with the STUN servers it configures for itself, which is the honest state of
+	// affairs -- two phones on different carriers may well need a relay this build does not have.
+	NetworkLog(ELogVerbosity::LOG_RELEASE, "[NGMP] Lobby mesh has no TURN credentials (this backend issues none), signalling starts immediately");
 #endif
 
-			// convert
-			NGMP_OnlineServicesManager::GetInstance()->GetHTTPManager()->SendPUTRequest(strURI.c_str(), EIPProtocolVersion::DONT_CARE, mapHeaders, strPostData.c_str(), [=](bool bSuccess, int statusCode, std::string strBody, HTTPRequest* pReq)
+	nlohmann::json jsonArgs;
+	jsonArgs["p_lobby_id"] = lobbyInfo.lobbyID;
+	if (!strPassword.empty())
+	{
+		jsonArgs["p_password"] = strPassword;
+	}
+
+	NetworkLog(ELogVerbosity::LOG_RELEASE, "[NGMP] Joining lobby with id %lld", (long long)lobbyInfo.lobbyID);
+
+	const int64_t nLobbyID = lobbyInfo.lobbyID;
+
+	NGMP_OnlineServicesManager::PostRpc("go_join_room_by_id", jsonArgs,
+		[this, nLobbyID](bool bSuccess, int statusCode, nlohmann::json jsonBody)
+		{
+			// reset trying to join
+			ResetLobbyTryingToJoin();
+
+			EJoinLobbyResult JoinResult = EJoinLobbyResult::JoinLobbyResult_JoinFailed;
+
+			if (!bSuccess)
+			{
+				if (gxRpcSays(jsonBody, "bad password"))
 				{
-					// reset trying to join
-					ResetLobbyTryingToJoin();
+					JoinResult = EJoinLobbyResult::JoinLobbyResult_BadPassword;
+					NetworkLog(ELogVerbosity::LOG_RELEASE, "[NGMP] Couldn't join lobby, the password was wrong");
+				}
+				else if (gxRpcSays(jsonBody, "room full"))
+				{
+					JoinResult = EJoinLobbyResult::JoinLobbyResult_FullRoom;
+					NetworkLog(ELogVerbosity::LOG_RELEASE, "[NGMP] Failed to join lobby: Lobby is full");
+				}
+				else if (gxRpcSays(jsonBody, "room not found"))
+				{
+					NetworkLog(ELogVerbosity::LOG_RELEASE, "[NGMP] Failed to join lobby: Lobby not found");
+				}
+				else
+				{
+					gxLogFailure("Joining the lobby", statusCode, jsonBody);
+				}
+			}
+			else
+			{
+				// One account, one seat: go_join_room_by_id hands back the room unchanged when this
+				// player is already in it, so a second device on one login sits in the first
+				// device's lobby rather than being refused. That is worth a line in the log because
+				// it is the first thing a player with a phone and a tablet blames the port for.
+				NetworkLog(ELogVerbosity::LOG_RELEASE, "[NGMP] Joined lobby %lld", (long long)nLobbyID);
+				JoinResult = EJoinLobbyResult::JoinLobbyResult_Success;
+			}
 
-					// GeneralsX @bugfix Android port 13/07/2026 - Log the raw server response
-					// unconditionally, before any status-code branching, so a rejected join
-					// always leaves behind the actual reason instead of forcing us to guess
-					// from whichever generic EJoinLobbyResult the switch below happens to map it to.
-					// Also log the host's exe_crc/ini_crc (already known client-side from the lobby
-					// list response) against our own, so a CRC mismatch is visible directly instead
-					// of inferred from an HTTP status code.
-					//
-					// GeneralsX @bugfix Android port 02/10/2026 ...but without the TURN username and
-					// token the body carries: players attach these logs to public issues.
-					std::string strLoggedBody = strBody;
-					try
+			if (JoinResult != EJoinLobbyResult::JoinLobbyResult_Success)
+			{
+				m_bAttemptingToJoinLobby = false;
+				if (m_callbackJoinedLobby != nullptr)
+				{
+					m_callbackJoinedLobby(JoinResult);
+				}
+				return;
+			}
+
+			// for safety
+			if (TheNGMPGame != nullptr)
+			{
+				NetworkLog(ELogVerbosity::LOG_RELEASE, "NGMP_OnlineServices_LobbyInterface::JoinLobby - Safety check - Expected NGMPGame to be null by now, it wasn't so forcefully destroying");
+				delete TheNGMPGame;
+				TheNGMPGame = nullptr;
+			}
+
+			// TODO_NGMP: Cleanup game + dont store 2 ptrs
+			TheNGMPGame = new NGMPGame();
+
+			// set in game, this actually means in lobby... not in game play, and is necessary to start the game
+			TheNGMPGame->setInGame();
+
+			// set some initial dummy data so the game doesnt balk; ApplyRoomState below replaces it
+			// with what the lobby says before anything is drawn.
+			TheNGMPGame->setStartingCash(TheGlobalData->m_defaultStartingCash);
+
+			// A join is a new room with new seats: nothing has been written to it yet, and no start
+			// of this room has been seen.
+			m_nReadySent = -1;
+			m_bStartObserved = false;
+			m_nextRoomPollTime = 0;
+
+			// ApplyRoomState needs the game object, which is why it runs after the lines above; it
+			// syncs the slots, marks the map question, and joins the room's channel.
+			if (!ApplyRoomState(jsonBody))
+			{
+				NetworkLog(ELogVerbosity::LOG_RELEASE, "[NGMP] The room refused to describe itself after a successful join");
+
+				m_bAttemptingToJoinLobby = false;
+				if (m_callbackJoinedLobby != nullptr)
+				{
+					m_callbackJoinedLobby(EJoinLobbyResult::JoinLobbyResult_JoinFailed);
+				}
+				return;
+			}
+
+			OnJoinedOrCreatedLobby(true, [this]()
+				{
+					m_bAttemptingToJoinLobby = false;
+					if (m_callbackJoinedLobby != nullptr)
 					{
-						nlohmann::json jsonLogged = nlohmann::json::parse(strBody);
-						for (const char* szSecret : { "turn_username", "turn_token" })
-						{
-							if (jsonLogged.contains(szSecret))
-							{
-								jsonLogged[szSecret] = jsonLogged[szSecret].get<std::string>().empty() ? "" : "<redacted>";
-							}
-						}
-						strLoggedBody = jsonLogged.dump();
+						m_callbackJoinedLobby(EJoinLobbyResult::JoinLobbyResult_Success);
 					}
-					catch (...)
-					{
-						strLoggedBody = "<unparsable, not logged>";
-					}
-					NetworkLog(ELogVerbosity::LOG_RELEASE, "[NGMP] JoinLobby response: lobbyID=%d statusCode=%d bSuccess=%d body=%s",
-						lobbyInfo.lobbyID, statusCode, (int)bSuccess, strLoggedBody.c_str());
-					NetworkLog(ELogVerbosity::LOG_RELEASE, "[NGMP] JoinLobby CRC check: host exe_crc=%u ini_crc=%u, local exe_crc=%u ini_crc=%u",
-						lobbyInfo.exe_crc, lobbyInfo.ini_crc, TheGlobalData->m_exeCRC, TheGlobalData->m_iniCRC);
-
-					// TODO_NGMP: Dont do extra get here, just return it in the put...
-					EJoinLobbyResult JoinResult = EJoinLobbyResult::JoinLobbyResult_JoinFailed;
-
-					// GeneralsX @bugfix Android port 13/09/2026 The server refuses a join
-					// with HTTP 200 and {"success":false} in the body, and "bSuccess" below
-					// is curl's verdict on the transfer, not the server's on the join. So a
-					// refusal was read as an accepted join, and the comment further down --
-					// "no response body from this, just http codes" -- was simply no longer
-					// true.
-					//
-					// What that looked like on a device: the joining player got "Joined
-					// lobby", sat in a lobby the server had never put them in, never
-					// appeared in the host's player list, could not take a slot, and was
-					// left behind when the host started. The empty turn_username/turn_token
-					// in that same refusal are the other half of it -- without TURN
-					// credentials the peer mesh has no relay to fall back on, so even the
-					// connection could not have been established.
-					bool bServerAccepted = true;
-					try
-					{
-						nlohmann::json jsonObject = nlohmann::json::parse(strBody);
-						if (jsonObject.contains("success"))
-						{
-							bServerAccepted = jsonObject["success"].get<bool>();
-						}
-					}
-					catch (...)
-					{
-						// An unparseable body is not a refusal; fall back to the status code.
-					}
-
-					// GeneralsX @bugfix Android port 03/10/2026 417 is the server's anticheat refusal
-					// (reported as such below); the "already in the lobby" hint misled a log reading.
-					if (!bServerAccepted && statusCode != 417)
-					{
-						NetworkLog(ELogVerbosity::LOG_RELEASE,
-							"[NGMP] JoinLobby refused by server (HTTP %d, success=false). The usual cause is that this account is already in the lobby -- one account cannot occupy two seats, so two devices need two accounts.",
-							statusCode);
-					}
-
-					if (statusCode == 200 && bSuccess && bServerAccepted)
-					{
-						JoinResult = EJoinLobbyResult::JoinLobbyResult_Success;
-					}
-					else if (statusCode == 401)
-					{
-						JoinResult = EJoinLobbyResult::JoinLobbyResult_BadPassword;
-					}
-					else if (statusCode == 406)
-					{
-						JoinResult = EJoinLobbyResult::JoinLobbyResult_FullRoom;
-					}
-					// TODO_NGMP: Handle room full error (JoinLobbyResult_FullRoom, can we even get that?
-
-					// no response body from this, just http codes
-					if (JoinResult == EJoinLobbyResult::JoinLobbyResult_Success)
-					{
-						NetworkLog(ELogVerbosity::LOG_RELEASE, "[NGMP] Joined lobby");
-
-						m_CurrentLobby = lobbyInfo;
-
-						// failing to parse this isnt really a fatal error, but would be weird
-						try
-						{
-							nlohmann::json jsonObject = nlohmann::json::parse(strBody);
-							JoinLobbyResponse resp = jsonObject.get<JoinLobbyResponse>();
-
-							m_strTURNUsername = resp.turn_username;
-							m_strTURNToken = resp.turn_token;
-							NetworkLog(ELogVerbosity::LOG_DEBUG, "Got TURN credentials (username empty=%d, token empty=%d)", (int)m_strTURNUsername.empty(), (int)m_strTURNToken.empty());
-							NetworkLog(ELogVerbosity::LOG_RELEASE, "[NGMP] JoinLobby stored TURN credentials (username empty=%d, token empty=%d)",
-								(int)m_strTURNUsername.empty(), (int)m_strTURNToken.empty());
-						}
-						catch (...)
-						{
-							NetworkLog(ELogVerbosity::LOG_RELEASE, "[NGMP] JoinLobby response could not be parsed for TURN credentials");
-						}
-
-#if defined(GENERALS_ONLINE_ENABLE_P2P_TRANSPORT)
-						// GeneralsX @bugfix Android port 02/10/2026 The mesh was built before this
-						// response (see above); give it the relay now and let signalling proceed.
-						if (m_pLobbyMesh != nullptr)
-						{
-							m_pLobbyMesh->ApplyTurnCredentials(m_strTURNUsername, m_strTURNToken);
-						}
-#endif
-
-						// for safety
-						if (TheNGMPGame != nullptr)
-						{
-							NetworkLog(ELogVerbosity::LOG_RELEASE, "NGMP_OnlineServices_LobbyInterface::JoinLobby - Safety check - Expected NGMPGame to be null by now, it wasn't so forcefully destroying");
-							delete TheNGMPGame;
-							TheNGMPGame = nullptr;
-						}
-
-						// TODO_NGMP: Cleanup game + dont store 2 ptrs
-						if (TheNGMPGame == nullptr)
-						{
-							TheNGMPGame = new NGMPGame();
-
-							if (lobbyInfo.lobby_type == ELobbyType::QuickMatch)
-							{
-								TheNGMPGame->markGameAsQM();
-							}
-
-							// set in game, this actually means in lobby... not in game play, and is necessary to start the game
-							TheNGMPGame->setInGame();
-
-							// set some initial dummy data so the game doesnt balk, we'll do UpdateRoomDataCache immediately below before invoking callback and doing the UI transition, user will never see it
-							TheNGMPGame->setStartingCash(TheGlobalData->m_defaultStartingCash);
-
-							// dont need to do these here, updateroomdatacache does it for us
-							//TheNGMPGame->SyncWithLobby(m_CurrentLobby);
-							//TheNGMPGame->UpdateSlotsFromCurrentLobby();
-
-							// TODO_NGMP: Rest of these
-							/*
-							TheNGMPGame.setExeCRC(info->getExeCRC());
-							TheNGMPGame.setIniCRC(info->getIniCRC());
-
-							TheNGMPGame.setHasPassword(info->getHasPassword());
-							TheNGMPGame.setGameName(info->getGameName());
-							*/
-						}
-
-						OnJoinedOrCreatedLobby(false, [=]()
-							{
-								m_bAttemptingToJoinLobby = false;
-								NGMP_OnlineServices_LobbyInterface* pLobbyInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_LobbyInterface>();
-								if (pLobbyInterface != nullptr && pLobbyInterface->m_callbackJoinedLobby != nullptr)
-								{
-									pLobbyInterface->m_callbackJoinedLobby(JoinResult);
-								}
-							});
-
-						// get latest lobby info immediately
-						UpdateRoomDataCache([=](bool bSuccess)
-							{
-
-							});
-					}
-					else if (statusCode == 401)
-					{
-						NetworkLog(ELogVerbosity::LOG_RELEASE, "[NGMP] Couldn't join lobby, unauthorized, probably the wrong password");
-					}
-					else if (statusCode == 404)
-					{
-						NetworkLog(ELogVerbosity::LOG_RELEASE, "[NGMP] Failed to join lobby: Lobby not found");
-					}
-					else if (statusCode == 406)
-					{
-						NetworkLog(ELogVerbosity::LOG_RELEASE, "[NGMP] Failed to join lobby: Lobby is full");
-					}
-					// GeneralsX @bugfix Android port 11/07/2026 - Match upstream: give this specific
-					// rejection its own log line instead of falling through as an unexplained failure.
-					// GeneralsX @bugfix Android port 13/07/2026 - This previously only logged; JoinResult
-					// stayed at the generic JoinLobbyResult_JoinFailed default, so the player always saw
-					// the generic "different version" fallback text instead of the real anticheat/CRC
-					// mismatch reason. Actually map the result so the UI shows what happened.
-					else if (statusCode == 417)
-					{
-						NetworkLog(ELogVerbosity::LOG_RELEASE, "[NGMP] Failed to join lobby: Anticheat mismatch");
-						JoinResult = EJoinLobbyResult::JoinLobbyResult_AnticheatMismatch;
-					}
-
-
-					if (JoinResult != EJoinLobbyResult::JoinLobbyResult_Success)
-					{
-						NGMP_OnlineServices_LobbyInterface* pLobbyInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_LobbyInterface>();
-						if (pLobbyInterface != nullptr && pLobbyInterface->m_callbackJoinedLobby != nullptr)
-						{
-							pLobbyInterface->m_callbackJoinedLobby(JoinResult);
-						}
-						m_bAttemptingToJoinLobby = false;
-					}
-
-
 				});
 		});
 }
 
+// GeneralsX @feature Android port 01/01/2027 Leaving is a room write, and one call covers both
+// cases the old client distinguished: go_leave_room deletes this player's member row, and when the
+// player leaving is the host it also closes the room and removes everybody else's. That is what
+// makes a host leaving a lobby read as "the host has left" for the others rather than as a lobby
+// with one fewer person -- their next poll gets "not a member of this room", which the room state
+// path already turns into the flag the game setup menu shows.
 void NGMP_OnlineServices_LobbyInterface::LeaveCurrentLobby()
 {
 	m_bCannotConnectToLobbyPending = false;
@@ -1477,16 +1802,48 @@ void NGMP_OnlineServices_LobbyInterface::LeaveCurrentLobby()
 	}
 
 	m_timeStartAutoReadyCountdown = -1;
-	
+
+	// GeneralsX @feature Android port 01/01/2027 The things that were true of this room and of no
+	// other: the ready value the server holds, whether this room's start has been seen, and when to
+	// ask about it next. Left unset, the first lobby of a session would believe it had already sent
+	// ready, and a second lobby would not poll for a second.
+	m_nReadySent = -1;
+	m_bStartObserved = false;
+	m_nextRoomPollTime = 0;
+	m_bRoomPollInFlight = false;
+
 	if (!IsInLobby())
 	{
 		return;
 	}
 
 	// leave on service
-	std::string strURI = std::format("{}/{}", NGMP_OnlineServicesManager::GetAPIEndpoint("Lobby"), m_CurrentLobby.lobbyID);
-	std::map<std::string, std::string> mapHeaders;
-	NGMP_OnlineServicesManager::GetInstance()->GetHTTPManager()->SendDELETERequest(strURI.c_str(), EIPProtocolVersion::DONT_CARE, mapHeaders, "", nullptr);
+	const std::string strRoomID = m_CurrentLobby.room_uuid;
+	if (!strRoomID.empty())
+	{
+		nlohmann::json jsonArgs;
+		jsonArgs["p_room"] = strRoomID;
+
+		NGMP_OnlineServicesManager::PostRpc("go_leave_room", jsonArgs,
+			[strRoomID](bool bSuccess, int statusCode, nlohmann::json jsonBody)
+			{
+				// A room that is already gone is not worth an error: leaving after a close, or after
+				// being kicked, arrives here too, and by then the row has had its members deleted.
+				if (!bSuccess && !gxRpcSays(jsonBody, "room not found"))
+				{
+					gxLogFailure("Leaving the lobby", statusCode, jsonBody);
+				}
+			});
+	}
+
+	// GeneralsX @feature Android port 01/01/2027 Close the channel with the room, not only our row
+	// in it: Realtime remembers the publish permission it checked when this client joined, so an
+	// open subscription can still broadcast as a player who left (see WebSocket::LeaveRoomChannel).
+	std::shared_ptr<WebSocket> pWS = NGMP_OnlineServicesManager::GetWebSocket();
+	if (pWS != nullptr)
+	{
+		pWS->LeaveRoomChannel();
+	}
 
 	// reset local data
 	ResetCachedRoomData();
@@ -1509,203 +1866,132 @@ LobbyEntry NGMP_OnlineServices_LobbyInterface::GetLobbyFromID(int64_t lobbyID)
 
 
 
-enum class ECreateLobbyResponseResult : int
-{
-	FAILED = 0,
-	SUCCEEDED = 1
-};
-
-struct CreateLobbyResponse
-{
-	ECreateLobbyResponseResult result = ECreateLobbyResponseResult::FAILED;
-	int64_t lobby_id = -1;
-	std::string turn_username;
-	std::string turn_token;
-
-	NLOHMANN_DEFINE_TYPE_INTRUSIVE(CreateLobbyResponse, result, lobby_id, turn_username, turn_token)
-};
-
+// GeneralsX @refactor Android port 01/01/2027 The shape of the answer changed as well as the call:
+// CreateLobby used to get {result, lobby_id, turn_username, turn_token} and then a second request
+// for the lobby itself, which is why it hand-built a first member row here. go_create_room answers
+// with the room state -- the host's row included, since the room is created with the host seated in
+// slot 0 and ready -- so this now sends a settings document and reads that state back, and the
+// "we always need to get the enc key etc" read that followed is gone with it.
+//
+// The two fields the old request carried that this one does not are preferred_port (a port the
+// dead service used to pin a peer to) and anticheat_id, which was a number identifying the Windows
+// anticheat plugin; on this platform the plugin is a stub and reported 0, and the version gate that
+// mattered is the crc pair, which goes into the settings document where every client can read it.
 void NGMP_OnlineServices_LobbyInterface::CreateLobby(UnicodeString strLobbyName, UnicodeString strInitialMapName, AsciiString strInitialMapPath, bool bIsOfficial, int initialMaxSize, bool bVanillaTeamsOnly, bool bTrackStats, uint32_t startingCash, bool bPassworded, std::string strPassword, bool bAllowObservers)
 {
-	NGMP_OnlineServicesManager::GetInstance()->GetAndParseServiceConfig([=]()
+	m_CurrentLobby = LobbyEntry();
+	// the creator is the first member: nobody joined before it
+	ResetJoinOrder();
+	m_bJoinOrderKnown = true;
+
+	// A host is starting a fresh room with a fresh socket view of it.
+	m_nReadySent = -1;
+	m_bStartObserved = false;
+	m_nextRoomPollTime = 0;
+	m_bRoomPollInFlight = false;
+
+	// sanitize map path
+	// we need to parse out the map name for custom maps... its an absolute path
+	// it's safe to just get the file name, dir name and file name MUST be the same. Game enforces this
+	const AsciiString sanitizedMapPath = gxMapFileLeaf(strInitialMapPath);
+
+	// UTF-8, as the PC client sends it and every client's game list reads it (see
+	// UpdateCurrentLobby_Map for what an 8-bit conversion did to a Russian install).
+	nlohmann::json jsonSettings;
+	jsonSettings["name"] = to_utf8(strLobbyName.str());
+	jsonSettings["map_name"] = to_utf8(strInitialMapName.str());
+	jsonSettings["map_path"] = sanitizedMapPath.str();
+	jsonSettings["is_map_official"] = bIsOfficial;
+	jsonSettings["max_players"] = initialMaxSize;
+	jsonSettings["vanilla_teams"] = bVanillaTeamsOnly;
+	jsonSettings["track_stats"] = bTrackStats;
+	jsonSettings["starting_cash"] = startingCash;
+	jsonSettings["allow_observers"] = bAllowObservers;
+	jsonSettings["exe_crc"] = TheGlobalData->m_exeCRC;
+	jsonSettings["ini_crc"] = TheGlobalData->m_iniCRC;
+	jsonSettings["max_cam_height"] = (int)NGMP_OnlineServicesManager::Settings.Camera_GetMaxHeight_WhenLobbyHost();
+	jsonSettings["lobby_type"] = (int)ELobbyType::CustomGame;
+	jsonSettings["ai_slots"] = nlohmann::json::array();
+
+	// GeneralsX @feature Android port 01/01/2027 The lock lives in the document, and the database
+	// reads it out of there for both the lobby list's "passworded" flag and the join check -- so an
+	// open lobby carries an empty password rather than no password key at all.
+	jsonSettings["password"] = bPassworded ? strPassword : std::string();
+
+	NetworkLog(ELogVerbosity::LOG_RELEASE, "[NGMP] CreateLobby request: name='%s' map_name='%s' map_path='%s' max_players=%d exe_crc=%u ini_crc=%u",
+		to_utf8(strLobbyName.str()).c_str(), to_utf8(strInitialMapName.str()).c_str(), sanitizedMapPath.str(),
+		initialMaxSize, TheGlobalData->m_exeCRC, TheGlobalData->m_iniCRC);
+
+	nlohmann::json jsonArgs;
+	jsonArgs["p_settings"] = jsonSettings;
+
+	NGMP_OnlineServicesManager::PostRpc("go_create_room", jsonArgs,
+		[this](bool bSuccess, int statusCode, nlohmann::json jsonBody)
 		{
-			m_CurrentLobby = LobbyEntry();
-			// the creator is the first member: nobody joined before it
-			ResetJoinOrder();
-			m_bJoinOrderKnown = true;
-			std::string strURI = NGMP_OnlineServicesManager::GetAPIEndpoint("Lobbies");
-			std::map<std::string, std::string> mapHeaders;
+			NGMP_OnlineServices_AuthInterface* pAuthInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_AuthInterface>();
+			NGMP_OnlineServices_LobbyInterface* pLobbyInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_LobbyInterface>();
 
-			// convert
-			// UTF-8, as the PC client sends it (see UpdateCurrentLobby_Map).
-			std::string strMapName = to_utf8(strInitialMapName.str());
+			if (pAuthInterface == nullptr || pLobbyInterface == nullptr)
+			{
+				NetworkLog(ELogVerbosity::LOG_RELEASE, "[NGMP] CreateLobby callback: required interface is null, aborting");
+				return;
+			}
 
-			// sanitize map path
-			// we need to parse out the map name for custom maps... its an absolute path
-			// it's safe to just get the file name, dir name and file name MUST be the same. Game enforces this
-			AsciiString sanitizedMapPath = gxMapFileLeaf(strInitialMapPath);
+			if (!bSuccess)
+			{
+				gxLogFailure("Creating the lobby", statusCode, jsonBody);
+				pLobbyInterface->InvokeCreateLobbyCallback(false);
+				return;
+			}
 
-			nlohmann::json j;
-			j["name"] = to_utf8(strLobbyName.str());
-			j["map_name"] = strMapName;
-			j["map_path"] = sanitizedMapPath.str();
-			j["map_official"] = bIsOfficial;
-			j["max_players"] = initialMaxSize;
+			// for safety
+			if (TheNGMPGame != nullptr)
+			{
+				NetworkLog(ELogVerbosity::LOG_RELEASE, "NGMP_OnlineServices_LobbyInterface::CreateLobby - Safety check - Expected NGMPGame to be null by now, it wasn't so forcefully destroying");
+				delete TheNGMPGame;
+				TheNGMPGame = nullptr;
+			}
 
-			// TODO_NGMP: Remove this and just hardcode it or provide from service
-			j["preferred_port"] = 0;
+			TheNGMPGame = new NGMPGame();
 
-			j["vanilla_teams"] = bVanillaTeamsOnly;
-			j["track_stats"] = bTrackStats;
-			j["starting_cash"] = startingCash;
-			j["passworded"] = bPassworded;
-			j["password"] = strPassword;
-			j["allow_observers"] = bAllowObservers;
-			j["exe_crc"] = TheGlobalData->m_exeCRC;
-			j["ini_crc"] = TheGlobalData->m_iniCRC;
-			j["max_cam_height"] = NGMP_OnlineServicesManager::Settings.Camera_GetMaxHeight_WhenLobbyHost();
-			// GeneralsX @bugfix Android port 11/07/2026 - Upstream (go_client/main) sends this
-			// field; our port was missing it entirely, which is a likely cause of the server
-			// rejecting CreateLobby requests outright (result: FAILED with no reason given).
-			j["anticheat_id"] = AnticheatPlugInterface::GetAnticheatIdentifier();
+			// set in game, this actually means in lobby... not in game play, and is necessary to start the game
+			TheNGMPGame->setInGame();
 
-			NetworkLog(ELogVerbosity::LOG_RELEASE, "[NGMP] CreateLobby request: name='%s' map_name='%s' map_path='%s' max_players=%d exe_crc=%u ini_crc=%u anticheat_id=%d",
-				to_utf8(strLobbyName.str()).c_str(), strMapName.c_str(), sanitizedMapPath.str(), initialMaxSize,
-				TheGlobalData->m_exeCRC, TheGlobalData->m_iniCRC, AnticheatPlugInterface::GetAnticheatIdentifier());
+			// reset before the room state lands
+			pLobbyInterface->ResetCachedRoomData();
 
-			std::string strPostData = j.dump();
+			if (!pLobbyInterface->ApplyRoomState(jsonBody))
+			{
+				NetworkLog(ELogVerbosity::LOG_RELEASE, "[NGMP] The room we created refused to describe itself");
+				pLobbyInterface->InvokeCreateLobbyCallback(false);
+				return;
+			}
 
-			NGMP_OnlineServicesManager::GetInstance()->GetHTTPManager()->SendPUTRequest(strURI.c_str(), EIPProtocolVersion::DONT_CARE, mapHeaders, strPostData.c_str(), [=](bool bSuccess, int statusCode, std::string strBody, HTTPRequest* pReq)
+			NetworkLog(ELogVerbosity::LOG_RELEASE, "[NGMP] Created lobby %lld (code %s)",
+				(long long)pLobbyInterface->GetCurrentLobby().lobbyID, pLobbyInterface->GetCurrentLobby().code.c_str());
+
+			// we always need to get the enc key etc
+			pLobbyInterface->OnJoinedOrCreatedLobby(true, [=]()
 				{
-					try
-					{
-						NGMP_OnlineServices_AuthInterface* pAuthInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_AuthInterface>();
-						NGMP_OnlineServices_LobbyInterface* pLobbyInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_LobbyInterface>();
+					pLobbyInterface->InvokeCreateLobbyCallback(true);
 
-						if (pAuthInterface == nullptr || pLobbyInterface == nullptr)
-						{
-							NetworkLog(ELogVerbosity::LOG_RELEASE, "[NGMP] CreateLobby callback: required interface is null, aborting");
-							return;
-						}
-
-						nlohmann::json jsonObject = nlohmann::json::parse(strBody);
-						CreateLobbyResponse resp = jsonObject.get<CreateLobbyResponse>();
-
-						m_strTURNUsername = resp.turn_username;
-						m_strTURNToken = resp.turn_token;
-						NetworkLog(ELogVerbosity::LOG_DEBUG, "Got TURN credentials (username empty=%d, token empty=%d)", (int)m_strTURNUsername.empty(), (int)m_strTURNToken.empty());
-
-#if defined(GENERALS_ONLINE_ENABLE_P2P_TRANSPORT)
-						// GeneralsX @bugfix Android port 02/10/2026 A mesh kept from a failed join was
-						// built with that join's (or no) credentials; OnJoinedOrCreatedLobby reuses it.
-						// Upstream 91f21934d.
-						if (m_pLobbyMesh != nullptr)
-						{
-							m_pLobbyMesh->ApplyTurnCredentials(m_strTURNUsername, m_strTURNToken);
-						}
-#endif
-
-
-						if (resp.result == ECreateLobbyResponseResult::SUCCEEDED)
-						{
-							// for safety
-							if (TheNGMPGame != nullptr)
-							{
-								NetworkLog(ELogVerbosity::LOG_RELEASE, "NGMP_OnlineServices_LobbyInterface::JoinLobby - Safety check - Expected NGMPGame to be null by now, it wasn't so forcefully destroying");
-								delete TheNGMPGame;
-								TheNGMPGame = nullptr;
-							}
-
-
-							// TODO_NGMP: Cleanup game + dont store 2 ptrs
-							if (TheNGMPGame == nullptr)
-							{
-								TheNGMPGame = new NGMPGame();
-
-								// dont need to mark as QM here, service marks it for us
-							}
-
-							// reset before copy
-							pLobbyInterface->ResetCachedRoomData();
-
-							// TODO: Do we need more info here? we kick off a lobby GET immediately, maybe that should be the response to creating
-
-							// store the basic info (lobby id), we will immediately kick off a full get				
-							m_CurrentLobby.lobbyID = resp.lobby_id;
-							m_CurrentLobby.owner = pAuthInterface->GetUserID();
-
-							AsciiString strName = AsciiString();
-
-							m_CurrentLobby.name = to_utf8(strLobbyName.str());
-							m_CurrentLobby.map_name = strMapName;
-							m_CurrentLobby.map_path = std::string(sanitizedMapPath.str());
-							m_CurrentLobby.current_players = 1;
-							m_CurrentLobby.max_players = initialMaxSize;
-							m_CurrentLobby.passworded = bPassworded;
-							m_CurrentLobby.password = strPassword;
-
-							LobbyMemberEntry me;
-
-							me.user_id = m_CurrentLobby.owner;
-							me.display_name = pAuthInterface->GetDisplayName();
-							me.m_bIsReady = true; // host is always ready
-
-							// TODO_NGMP: Remove this and just hardcode it or provide from service
-							me.preferredPort = 0;
-
-							m_CurrentLobby.members.push_back(me);
-
-							// set in game, this actually means in lobby... not in game play, and is necessary to start the game
-							TheNGMPGame->setInGame();
-
-							TheNGMPGame->SyncWithLobby(m_CurrentLobby);
-							TheNGMPGame->UpdateSlotsFromCurrentLobby();
-
-							// we always need to get the enc key etc
-							pLobbyInterface->OnJoinedOrCreatedLobby(false, [=]()
-								{
-									// TODO_NGMP: Impl
-									pLobbyInterface->InvokeCreateLobbyCallback(resp.result == ECreateLobbyResponseResult::SUCCEEDED);
-
-									// Set our properties
-									pLobbyInterface->ApplyLocalUserPropertiesToCurrentNetworkRoom();
-								});
-						}
-						else
-						{
-							NetworkLog(ELogVerbosity::LOG_RELEASE, "[NGMP] Failed to create lobby!\n");
-
-							pLobbyInterface->InvokeCreateLobbyCallback(resp.result == ECreateLobbyResponseResult::SUCCEEDED);
-						}
-
-
-					}
-					catch (...)
-					{
-
-					}
-
+					// Set our properties
+					pLobbyInterface->ApplyLocalUserPropertiesToCurrentNetworkRoom();
 				});
 		});
 }
 
+// GeneralsX @refactor Android port 01/01/2027 What happens the moment a client is in a room, on
+// either path. The anticheat session call is gone with the rest of that layer: the plugin this port
+// carries is a stub whose only effect was a log line, and there is no server here that could ask it
+// a question (see the crc note in JoinLobby for what replaced the version gate).
 void NGMP_OnlineServices_LobbyInterface::OnJoinedOrCreatedLobby(bool bAlreadyUpdatedDetails, std::function<void(void)> fnCallback)
 {
-	// GeneralsX @bugfix Android port 11/07/2026 - Match upstream: notify the anticheat plugin
-	// interface that a lobby session began. No-op on the non-Windows stub, kept for parity.
-	NetworkLog(ELogVerbosity::LOG_RELEASE, "[AC] Begin Session 0");
-	AnticheatPlugInterface::BeginSession();
-	NetworkLog(ELogVerbosity::LOG_RELEASE, "[AC] Begin Session End");
-
 	// join the network mesh too
 #if defined(GENERALS_ONLINE_ENABLE_P2P_TRANSPORT)
 	if (m_pLobbyMesh == nullptr)
 	{
-		fprintf(stderr, "DEBUG-P2P: OnJoinedOrCreatedLobby creating NetworkMesh\n");
-		fflush(stderr);
 		m_pLobbyMesh = new NetworkMesh();
-		fprintf(stderr, "DEBUG-P2P: OnJoinedOrCreatedLobby NetworkMesh created -> %p\n", (void*)m_pLobbyMesh);
-		fflush(stderr);
 	}
 #endif
 
@@ -1714,15 +2000,23 @@ void NGMP_OnlineServices_LobbyInterface::OnJoinedOrCreatedLobby(bool bAlreadyUpd
 	// reset timer
 	m_timeStartAutoReadyCountdown = -1;
 
-	// TODO_NGMP: We need this on create, but this is a double call on join because we already got this info
-	// must be done in a callback, this is an async function
+	// GeneralsX @bugfix Android port 01/01/2027 The callback used to run only from inside the
+	// "details still need fetching" branch, so a caller that passed bAlreadyUpdatedDetails=true got
+	// no answer at all -- which is what the join and create paths below would have done, since both
+	// now receive the room state in their own reply. Both branches run it; the read branch runs it
+	// when the read comes back, because that is the ordering its callers expect.
 	if (!bAlreadyUpdatedDetails)
 	{
-		UpdateRoomDataCache([=](bool bSuccess)
+		UpdateRoomDataCache([fnCallback](bool bSuccess)
 			{
-				fnCallback();
+				if (fnCallback != nullptr)
+				{
+					fnCallback();
+				}
 			});
 	}
-
-
+	else if (fnCallback != nullptr)
+	{
+		fnCallback();
+	}
 }

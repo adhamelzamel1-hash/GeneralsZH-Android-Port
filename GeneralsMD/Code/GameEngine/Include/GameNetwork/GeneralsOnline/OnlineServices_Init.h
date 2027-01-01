@@ -171,24 +171,18 @@ public:
 
 	void Shutdown();
 
-	void SendData_ChangeName(UnicodeString& strNewName);
-	void SendData_RoomChatMessage(UnicodeString& msg, bool bIsAction);
+	// GeneralsX @refactor Android port 01/01/2027 Only the messages a lobby channel
+	// actually carries are sent from here now. The ones the old service did with its
+	// own bookkeeping -- joining a group room, marking ready, changing the persona
+	// name, lobby password, friend-list subscriptions -- are database calls against
+	// the Supabase RPCs, and live with the code that owns the room (LobbyInterface)
+	// or the profile (AuthInterface).
 	void SendData_FriendMessage(UnicodeString& msg, int64_t target_user_id);
 	void SendData_LobbyChatMessage(UnicodeString& msg, bool bIsAction, bool bIsAnnouncement, bool bShowAnnouncementToHost);
-	void SendData_JoinNetworkRoom(int roomID);
-	void SendData_LeaveNetworkRoom();
-	void SendData_MarkReady(bool bReady);
 
 	void SendData_RequestSignalling(int64_t targetUserID);
 	void SendData_Signalling(int64_t targetUserID, std::vector<uint8_t> vecPayload);
 	void SendData_StartGame();
-
-	void SendData_ChangeLobbyPassword(UnicodeString& strNewPassword);
-	void SendData_RemoveLobbyPassword();
-
-	void SendData_SubscribeRealtimeUpdates();
-	void SendData_UnsubscribeRealtimeUpdates();
-
 
 	void SendData_CountdownStarted();
 
@@ -200,6 +194,66 @@ public:
 	int Ping();
 
 	void Send(const char* message);
+
+	// GeneralsX @feature Android port 01/01/2027 Supabase Realtime relays a
+	// lobby's traffic over a private Phoenix channel named "room:<uuid>", and
+	// the join -- not the transport connect -- is the step that runs the row
+	// level security check. JoinRoomChannel is therefore what actually admits
+	// the player to a lobby's traffic; the socket re-joins by itself after a
+	// reconnect with the same room id.
+	void JoinRoomChannel(const std::string& strRoomID);
+	void LeaveRoomChannel();
+	bool IsInRoomChannel() { return m_bChannelJoined && !m_strRoomChannel.empty(); }
+	// Broadcast pushes must carry the join_ref of the channel they belong to.
+	const std::string& GetRoomChannelJoinRef() { return m_strChannelJoinRef; }
+	std::string NextPhoenixRef();
+
+	// GeneralsX @feature Android port 01/01/2027 Framing helpers for the Phoenix
+	// transport Supabase Realtime speaks. BuildBroadcastFrame wraps one of the
+	// engine's own JSON messages in the channel push frame; HandleInboundFrame
+	// takes a parsed inbound frame and, when it carries a game message, hands it
+	// back through jsonEngineMessage and returns true. Control frames -- the
+	// channel join result, the heartbeat ack, close and error -- are dealt with
+	// here and return false, so the message switch in Tick only ever sees
+	// messages it knows.
+	bool BuildBroadcastFrame(const char* szEngineMessage, std::string* strFrame);
+	bool HandleInboundFrame(const nlohmann::json& jsonFrame, nlohmann::json* jsonEngineMessage);
+
+	// GeneralsX @feature Android port 01/01/2027 Puts one already-framed Phoenix
+	// array on the wire (or queues the engine message behind it while offline).
+	// Caller holds the socket lock, exactly as Tick() does.
+	void TransmitFrame(const std::string& strFrame);
+	void SendChannelJoin();
+
+	// GeneralsX @feature Android port 01/01/2027 The old service echoed a
+	// player's own chat back to them and the menus print on that echo, so a
+	// channel configured with self:false has to supply it locally. One message
+	// is drained per tick, mirroring the single frame the receive path reads.
+	void QueueLocalEcho(const nlohmann::json& jsonIncomingShaped);
+	std::vector<nlohmann::json> m_vecLocalEchoMsgs;
+
+	// GeneralsX @feature Android port 01/01/2027 Chat rendering split out of the
+	// message switch so the local echo and the channel copy share one code path.
+	// A lobby has one chat, so the lobby delivery prints into whichever box is up.
+	void DeliverLobbyChatMessage(nlohmann::json& jsonObject);
+	void DeliverFriendChatMessage(nlohmann::json& jsonObject);
+
+	// GeneralsX @feature Android port 01/01/2027 The whole-mesh connectivity
+	// check used to be arbitrated by the service, which collected every peer's
+	// report and answered the host. With a peer-to-peer channel the host is the
+	// collector, so it needs to remember who was asked and what they said.
+	struct MeshCheckPeer
+	{
+		int64_t userID = -1;
+		std::vector<int64_t> vecConnected;
+		std::vector<int64_t> vecConnecting;
+		bool bResponded = false;
+	};
+	int64_t m_meshCheckID = 0;
+	int64_t m_meshCheckStartedAt = -1;
+	std::vector<MeshCheckPeer> m_vecMeshCheckPeers;
+	const int64_t m_timeMeshCheckTimeout = 8000;
+	void FinishMeshConnectivityCheck();
 
 	// TODO_STEAM: clear this on connect
 	std::queue<std::vector<uint8_t>> m_pendingSignals;
@@ -250,6 +304,20 @@ private:
 	int64_t m_lastPing = -1;
 	const int64_t m_timeBetweenUserPings = 1000;
 	const int64_t m_timeForWSTimeout = 20000;
+
+	// GeneralsX @feature Android port 01/01/2027 Phoenix channel state for the
+	// Supabase Realtime transport: the room uuid whose channel is joined, the
+	// join_ref the server echoed back, and a monotonically increasing ref
+	// string stamped on every push so its phx_reply can be matched. The
+	// heartbeat replaces the old protocol's PING/PONG pair -- its reply is what
+	// keeps m_lastPong fresh, so the existing timeout/reconnect logic works
+	// unchanged.
+	std::string m_strRoomChannel;
+	std::string m_strChannelJoinRef;
+	bool m_bChannelJoined = false;
+	bool m_bChannelJoinPending = false;
+	int64_t m_lastChannelJoinTry = -1;
+	int64_t m_nextPhoenixRef = 0;
 
 	std::atomic<bool> m_bShuttingDown = false;
 
@@ -312,8 +380,13 @@ struct ServiceConfig
 
 	bool use_default_config = false;
 	int ra_slack_override_percent_in_default = 10;
-	bool do_probes = true;
-	bool do_replay_upload = true;
+	// GeneralsX @tweak Android port 01/01/2027 These two drove uploads to presigned S3 URLs the
+	// old service handed out with a match's result. This backend stores nothing about a finished
+	// match, so there is no URL to upload to: the flags are off by default rather than left
+	// switched on and failing. Every other value here is now the whole configuration, because the
+	// service that used to override it at startup is gone (see GetServiceConfig below).
+	bool do_probes = false;
+	bool do_replay_upload = false;
 
 	int network_mesh_histogram_duration = 20000;
 
@@ -371,6 +444,49 @@ public:
 #endif
 	static std::string GetAPIEndpoint(const char* szEndpoint);
 
+	// GeneralsX @feature Android port 01/01/2027 GeneralsOnline's hosted backend
+	// (api.playgenerals.online) no longer exists, so the lobby state and the
+	// peer-to-peer signalling relay were moved to a Supabase project: Postgres
+	// RPCs (go_*) for every room mutation, and the private Realtime channel
+	// "room:<uuid>" for signalling, chat and the start broadcast. Only the
+	// publishable (anon) key ships in the binary -- Row Level Security is what
+	// keeps a player inside their own rooms, so there is nothing to leak.
+	// A launcher-written file may point the client at another project.
+	static const char* GetSupabaseURL();
+	static const char* GetSupabaseAnonKey();
+	// Called by the platform glue before login when the launcher supplies its own
+	// project. Empty or null arguments keep the current value.
+	static void SetSupabaseProject(const char* szURL, const char* szAnonKey);
+	// wss://<project>/realtime/v1/websocket?apikey=<key>&vsn=2.0.0
+	static std::string GetRealtimeWSURL();
+	// https://<project>/rest/v1/rpc/<name>
+	static std::string GetRpcURL(const char* szRpcName);
+	// https://<project>/<path>
+	static std::string GetProjectURL(const char* szPath);
+	// apikey + JSON content type + the player's bearer token. Sent by value so
+	// callers can hand the map straight to HTTPManager, which wants a mutable
+	// reference.
+	static std::map<std::string, std::string> GetSupabaseHeaders();
+
+	// GeneralsX @feature Android port 01/01/2027 Calls one of the backend's
+	// go_* functions. Every lobby operation in the new architecture is such a
+	// call: the database applies the rule (is this player the host, is that slot
+	// free, is the room still in the lobby) inside a transaction and answers with
+	// the whole room state, or with an error the caller can show. The callback
+	// runs on the HTTP completion thread with the parsed body -- an object on
+	// success, the error document (code/message) otherwise.
+	static void PostRpc(const char* szRpcName, const nlohmann::json& jsonArgs,
+		std::function<void(bool bSuccess, int statusCode, nlohmann::json jsonBody)> cbOnDone,
+		int timeoutMS = 10000);
+
+	// GeneralsX @feature Android port 01/01/2027 Realtime relays a broadcast to
+	// every member of the channel, so the engine tags its own messages with a
+	// recipient id and drops the ones not addressed to it. One channel event
+	// name carries all message types; the msg_id inside the payload selects the
+	// handler, exactly as the old WebSocket protocol did.
+	static const char* const GX_REALTIME_EVENT;
+	static const char* const GX_REALTIME_TOPIC_PREFIX;
+
 	static void CreateInstance()
 	{
 		if (m_pOnlineServicesManager == nullptr)
@@ -389,8 +505,6 @@ public:
 			m_pOnlineServicesManager = nullptr;
 		}
 	}
-
-	void CommitReplay(AsciiString absoluteReplayPath);
 
 	static NGMP_OnlineServicesManager* GetInstance()
 	{
@@ -450,8 +564,6 @@ public:
 
 	void WaitForScreenshotThreads();
 
-	void GetAndParseServiceConfig(std::function<void(void)> cbOnDone);
-
 	// GeneralsX @bugfix Android port 11/07/2026 defined out-of-line in
 	// OnlineServices_Init.cpp instead of inline here -- NGMP_interfaces.h
 	// includes this header BEFORE OnlineServices_Auth.h/LobbyInterface.h/
@@ -465,8 +577,6 @@ public:
 	// lets the compiler see the complete types and inline their implicit
 	// destructors directly, with no external symbol required.
 	~NGMP_OnlineServicesManager();
-
-	void StartVersionCheck(std::function<void(bool bSuccess, bool bNeedsUpdate)> fnCallback);
 
 	std::shared_ptr<WebSocket> Internal_GetWebSocket() const { return m_pWebSocket; }
 	HTTPManager* GetHTTPManager() const { return m_pHTTPManager; }

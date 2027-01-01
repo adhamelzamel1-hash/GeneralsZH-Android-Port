@@ -704,7 +704,11 @@ NetworkMesh::NetworkMesh()
 	// and a dead :53 TURN put the relay candidate at ~11.5 s, after the 10 s connect timeout, so
 	// every connection failed with 5008 just before its fallback route existed. Google's STUN sits
 	// second so a network that blocks 3478 still learns its public address at once.
-	const std::string stunList = GXRemoteConfig::get("stun_servers", "stun:stun.playgenerals.online:3478,stun:stun.l.google.com:19302,stun:stun.playgenerals.online:53");
+	// GeneralsX @refactor Android port 01/01/2027 stun.playgenerals.online is gone with the service
+	// that ran it, and it was both ends of the list it framed: what is left are two public STUN
+	// servers that resolve to different addresses, which is the whole job -- a server reflexive
+	// candidate per interface, so two devices on the same carrier can still find each other.
+	const std::string stunList = GXRemoteConfig::get("stun_servers", "stun:stun.l.google.com:19302,stun:stun.cloudflare.com:3478");
 	SteamNetworkingUtils()->SetGlobalConfigValueString(k_ESteamNetworkingConfig_P2P_STUN_ServerList, stunList.c_str());
 	fprintf(stderr, "DEBUG-P2P: NetworkMesh ctor STUN server list set\n");
 	fflush(stderr);
@@ -730,7 +734,15 @@ NetworkMesh::NetworkMesh()
 	// The result on two devices was a lobby where neither player could reach the
 	// other: credentials present, relays silently absent, and a mesh with
 	// nothing to fall back on when the direct path did not come up.
-	const std::string turnListValue = GXRemoteConfig::get("turn_servers", "turn:turn.playgenerals.online:3478,turn:turn.playgenerals.online:53");
+	//
+	// GeneralsX @refactor Android port 01/01/2027 The default list is empty now. The servers it used
+	// to name belonged to the service, which also handed out the credentials for them in the join
+	// response; this backend has neither. Dead names are worse than no list -- the ICE client walks
+	// every server per interface and pays a timeout for each, which is how a connect runs past its
+	// 10 s limit (issue #37 above). What a match is built from is host-local and server-reflexive
+	// addresses. If the two-device test finds carrier NAT pairs that cannot meet, the answer is a
+	// relay URL in turn_servers plus a credential source for it, not a change to this default.
+	const std::string turnListValue = GXRemoteConfig::get("turn_servers", "");
 	const char* turnList = turnListValue.c_str();
 
 	m_strTurnUsername = pLobbyInterface->GetLobbyTurnUsername();

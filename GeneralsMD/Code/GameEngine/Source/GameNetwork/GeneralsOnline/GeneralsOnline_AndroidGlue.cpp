@@ -5,6 +5,9 @@
 // WOLGameSetupMenu.cpp, which this port originally skipped); now that the
 // real WOLGameSetupMenu.cpp/WOLWelcomeMenu.cpp/etc. are ported too, those
 // stubs were deleted to avoid duplicate-symbol link errors.
+// GeneralsX @refactor Android port 01/01/2027 What this file reads of the launcher has narrowed to
+// the session stores: the marker's refresh token (and the shared_prefs one older launchers wrote),
+// which is all a returning player is. The sign-in itself is the engine's now -- see EnsureSession.
 
 #include "GameNetwork/GeneralsOnline/NGMP_interfaces.h"
 #include "GameClient/GameText.h"
@@ -13,7 +16,6 @@
 #include "GameNetwork/GameSpyOverlay.h"
 #include "GameClient/Shell.h"
 #include "Common/GameEngine.h"
-#include <cstdlib>
 #include <string>
 
 #if defined(__ANDROID__)
@@ -28,12 +30,6 @@ namespace
 	struct AndroidSession
 	{
 		std::string sessionToken;
-		std::string userId;
-		std::string displayName;
-		std::string wsUri;
-		std::string machineGuid;
-		std::string macAddr;
-		std::string volSerial;
 		std::string refreshToken;
 	};
 
@@ -81,61 +77,22 @@ namespace
 			const char* value = eq + 1;
 
 			if (strcmp(key, "session_token") == 0) outSession.sessionToken = value;
-			else if (strcmp(key, "user_id") == 0) outSession.userId = value;
-			else if (strcmp(key, "display_name") == 0) outSession.displayName = value;
-			else if (strcmp(key, "ws_uri") == 0) outSession.wsUri = value;
-			else if (strcmp(key, "machine_guid") == 0) outSession.machineGuid = value;
-			else if (strcmp(key, "mac_addr") == 0) outSession.macAddr = value;
-			else if (strcmp(key, "vol_serial") == 0) outSession.volSerial = value;
 			else if (strcmp(key, "refresh_token") == 0) outSession.refreshToken = value;
 		}
 		fclose(f);
 
-		bool bValid = !outSession.sessionToken.empty() && !outSession.wsUri.empty();
-		fprintf(stderr, "DEBUG-ONLINE: ReadAndroidSession parsed '%s' -- hasToken=%d hasWsUri=%d valid=%d\n",
-			markerPath, !outSession.sessionToken.empty(), !outSession.wsUri.empty(), (int)bValid);
+		// GeneralsX @refactor Android port 01/01/2027 Only the session token is required now. The
+		// socket address used to have to be in the file because the service named its own endpoint
+		// per login; the realtime URL is derived from the project, so a launcher that never wrote a
+		// ws_uri line signs in exactly the same as one that did.
+		bool bValid = !outSession.sessionToken.empty();
+		fprintf(stderr, "DEBUG-ONLINE: ReadAndroidSession parsed '%s' -- hasToken=%d valid=%d\n",
+			markerPath, !outSession.sessionToken.empty(), (int)bValid);
 		fflush(stderr);
 		return bValid;
 	}
 }
 #endif // __ANDROID__
-
-void GeneralsOnline_GetDeviceIdentity(std::string& outMachineGuid,
-	std::string& outMacAddr, std::string& outVolSerial)
-{
-	outMachineGuid.clear();
-	outMacAddr.clear();
-	outVolSerial.clear();
-
-#if defined(__ANDROID__)
-	// Read once and keep. This is called from the auth path, which can run
-	// on every session refresh; the marker file only changes at sign-in, and
-	// a sign-in means a fresh process anyway.
-	//
-	// Deliberately ignores ReadAndroidSession's validity result: a refresh
-	// runs precisely when the session token has gone stale, and the identity
-	// fields are still the right ones to send in that case.
-	static bool s_read = false;
-	static std::string s_machineGuid;
-	static std::string s_macAddr;
-	static std::string s_volSerial;
-
-	if (!s_read)
-	{
-		AndroidSession session;
-		ReadAndroidSession(session);
-		s_machineGuid = session.machineGuid;
-		s_macAddr = session.macAddr;
-		s_volSerial = session.volSerial;
-		s_read = true;
-	}
-
-	outMachineGuid = s_machineGuid;
-	outMacAddr = s_macAddr;
-	outVolSerial = s_volSerial;
-#endif
-}
-
 #if defined(__ANDROID__)
 namespace
 {
@@ -258,24 +215,131 @@ bool GeneralsOnline_StoreRenewedSession(const std::string& sessionToken, const s
 #endif
 }
 
+// GeneralsX @feature Android port 01/01/2027 Forgets the session this device holds: the marker's two
+// token lines are dropped and the copy in the launcher's preferences is emptied, so a sign-out cannot
+// be undone by whichever store the next launch reads first. Everything else stays -- the device
+// identity in particular, which is not a credential. True when no stored token is left to find; on a
+// build with no launcher file to speak of, there is none by definition.
+bool GeneralsOnline_ClearStoredSession()
+{
+#if defined(__ANDROID__)
+	bool bCleared = true;
+
+	const std::string strMarker = MarkerPath();
+	if (!strMarker.empty())
+	{
+		std::string content;
+		FILE* in = fopen(strMarker.c_str(), "r");
+		if (in != nullptr)
+		{
+			char line[4096];
+			while (fgets(line, sizeof(line), in) != nullptr)
+			{
+				if (strncmp(line, "session_token=", 14) == 0 || strncmp(line, "refresh_token=", 14) == 0)
+				{
+					continue;
+				}
+				content += line;
+				if (!content.empty() && content.back() != '\n')
+				{
+					content += '\n';
+				}
+			}
+			fclose(in);
+		}
+
+		if (!content.empty())
+		{
+			std::string tmp = strMarker + ".tmp";
+			FILE* out = fopen(tmp.c_str(), "w");
+			if (out == nullptr)
+			{
+				bCleared = false;
+			}
+			else
+			{
+				bool bWritten = fwrite(content.data(), 1, content.size(), out) == content.size();
+				bWritten = (fclose(out) == 0) && bWritten;
+				if (!bWritten || rename(tmp.c_str(), strMarker.c_str()) != 0)
+				{
+					remove(tmp.c_str());
+					bCleared = false;
+				}
+			}
+		}
+	}
+
+	// Preference keys are emptied rather than the rows removed: the launcher keeps its own copy of
+	// the file in memory and writes the whole map back when it exits, so a deleted row would come
+	// straight back. An empty value is read as "no token" by ReadRefreshTokenFromLauncherPrefs.
+	const char* internalPath = SDL_GetAndroidInternalStoragePath();
+	if (internalPath != nullptr)
+	{
+		std::string path = std::string(internalPath) + "/../shared_prefs/generalsonline_session.xml";
+		FILE* f = fopen(path.c_str(), "r");
+		if (f != nullptr)
+		{
+			std::string xml;
+			char buf[4096];
+			size_t n;
+			while ((n = fread(buf, 1, sizeof(buf), f)) > 0)
+			{
+				xml.append(buf, n);
+			}
+			fclose(f);
+
+			bool bChanged = false;
+			const char* keys[] = { "session_token", "refresh_token" };
+			for (const char* szKey : keys)
+			{
+				const std::string open = std::string("<string name=\"") + szKey + "\">";
+				size_t start = xml.find(open);
+				if (start == std::string::npos)
+				{
+					continue;
+				}
+				start += open.size();
+				size_t end = xml.find("</string>", start);
+				if (end == std::string::npos || end == start)
+				{
+					continue;
+				}
+				xml.erase(start, end - start);
+				bChanged = true;
+			}
+
+			if (bChanged)
+			{
+				std::string tmp = path + ".tmp";
+				FILE* out = fopen(tmp.c_str(), "w");
+				if (out != nullptr)
+				{
+					bool bWritten = fwrite(xml.data(), 1, xml.size(), out) == xml.size();
+					bWritten = (fclose(out) == 0) && bWritten;
+					if (!bWritten || rename(tmp.c_str(), path.c_str()) != 0)
+					{
+						remove(tmp.c_str());
+						bCleared = false;
+					}
+				}
+				else
+				{
+					bCleared = false;
+				}
+			}
+		}
+	}
+
+	return bCleared;
+#else
+	return true;
+#endif
+}
+
 bool TryStartGeneralsOnline()
 {
 #if defined(__ANDROID__)
 	fprintf(stderr, "DEBUG-ONLINE: TryStartGeneralsOnline enter\n");
-	fflush(stderr);
-	AndroidSession session;
-	if (!ReadAndroidSession(session))
-	{
-		// Not signed in yet -- the player needs to use the GeneralsOnline
-		// Account screen in the Settings app first. Fall through to the
-		// legacy path (which will show its own "can't connect" message);
-		// a friendlier prompt here is a follow-up.
-		fprintf(stderr, "DEBUG-ONLINE: TryStartGeneralsOnline -- no valid session, falling through to legacy path\n");
-		fflush(stderr);
-		return false;
-	}
-	fprintf(stderr, "DEBUG-ONLINE: TryStartGeneralsOnline -- session found, userId=%s displayName=%s\n",
-		session.userId.c_str(), session.displayName.c_str());
 	fflush(stderr);
 
 	if (NGMP_OnlineServicesManager::GetInstance() == nullptr)
@@ -284,81 +348,63 @@ bool TryStartGeneralsOnline()
 		NGMP_OnlineServicesManager::GetInstance()->Init();
 	}
 
-	// GeneralsX @bugfix Android port 10/07/2026 the launcher already exchanged
-	// its device code for a session token before the game even started; that
-	// token was being read from the marker file and then silently discarded
-	// here, so NGMP_OnlineServices_AuthInterface::IsLoggedIn() stayed false
-	// and every authenticated call (GetFriendsList/GetBlockList, fired right
-	// after WS connect below) went out with no Authorization header and got
-	// rejected 401 by the server (confirmed via a real device log).
 	NGMP_OnlineServices_AuthInterface* pAuthInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_AuthInterface>();
-	if (pAuthInterface != nullptr)
+	if (pAuthInterface == nullptr)
 	{
-		int64_t userID = static_cast<int64_t>(std::strtoll(session.userId.c_str(), nullptr, 10));
-		pAuthInterface->SetExternalSession(session.sessionToken, userID, session.displayName);
-
-		// GeneralsX @bugfix Android port 11/07/2026 upstream's real login
-		// flow (NGMP_OnlineServices_AuthInterface::BeginLogin()) always calls
-		// this before reaching the Welcome screen -- it's what actually
-		// fetches the MOTD (ProcessMOTD()) that WOLWelcomeMenu.cpp's news
-		// listbox reads. Our Android glue bypasses BeginLogin() entirely
-		// (the launcher already has a session token), so the MOTD was never
-		// fetched and the listbox only ever showed its fallback string.
-		// This call doesn't need auth (empty headers) and doesn't block --
-		// it races the WebSocket connect below, but a single small MOTD GET
-		// is comfortably faster in practice.
-		pAuthInterface->GoToDetermineNetworkCaps();
+		fprintf(stderr, "DEBUG-ONLINE: TryStartGeneralsOnline -- no auth interface, falling through to legacy path\n");
+		fflush(stderr);
+		return false;
 	}
+
+	// GeneralsX @refactor Android port 01/01/2027 The session file used to BE the login: the launcher
+	// (GeneralsOnlineActivity.java) ran a browser flow against playgenerals.online, wrote the token it
+	// got, and this adopted it and opened the socket without ever asking the backend whether that
+	// session was real -- which is how a stale marker left a "Connecting" box on screen forever. The
+	// engine establishes its own session now (EnsureSession: renew what this device stored, otherwise
+	// take an anonymous account, then read the profile), so a marker from the dead service is just a
+	// session the backend does not recognise: it costs a sign-in, not the game, and a player who never
+	// opened the launcher's account screen still gets online. The file is still read, for the log line
+	// and the refresh token in it -- which store it came from is the first thing to know when an
+	// identity does not come back.
+	AndroidSession session;
+	const bool bMarker = ReadAndroidSession(session);
+	fprintf(stderr, "DEBUG-ONLINE: TryStartGeneralsOnline -- session file %s, stored refresh token %s\n",
+		bMarker ? "present" : "absent", session.refreshToken.empty() ? "not found" : "found");
+	fflush(stderr);
 
 	ClearGSMessageBoxes();
 	GSMessageBoxNoButtons(UnicodeString(L"GeneralsOnline"), TheGameText->fetch("GX:Connecting"), false);
 
-	const std::string wsUri = session.wsUri;
-	auto connect = [wsUri]()
-	{
-		fprintf(stderr, "DEBUG-ONLINE: TryStartGeneralsOnline -- calling OnLogin, wsUri=%s\n", wsUri.c_str());
-		fflush(stderr);
-		NGMP_OnlineServicesManager::GetInstance()->OnLogin(ELoginResult::Success, wsUri.c_str(), []()
+	// GeneralsX @feature Android port 01/01/2027 The realtime channel is opened here rather than by
+	// the auth path's own completion, because this entry point is the one that knows what comes next:
+	// upstream's login screen has its own idea of where a finished login goes and the Online button
+	// does not use it. OnLogin's callback fires once the channel is up, which is the moment the
+	// welcome menu can start polling rooms.
+	pAuthInterface->EnsureSession([](bool bHaveSession)
+		{
+			if (!bHaveSession)
 			{
-				// GeneralsX @feature Android port 11/07/2026 the real upstream
-				// WOLWelcomeMenu (ported from GeneralsOnlineDevelopmentTeam/
-				// GameClient) replaces our earlier hand-rolled GeneralsOnlineHome
-				// screen -- same entry point upstream's own MainMenu -> Online
-				// button flow uses.
-				fprintf(stderr, "DEBUG-ONLINE: OnLogin callback fired, pushing WOLWelcomeMenu.wnd\n");
+				fprintf(stderr, "DEBUG-ONLINE: TryStartGeneralsOnline -- no session, not connecting\n");
 				fflush(stderr);
-				ClearGSMessageBoxes();
-				TheShell->push("Menus/WOLWelcomeMenu.wnd");
-			});
-		fprintf(stderr, "DEBUG-ONLINE: TryStartGeneralsOnline -- OnLogin call returned, exiting\n");
-		fflush(stderr);
-	};
+				AbortGeneralsOnlineStart(false, "the backend refused the sign-in");
+				return;
+			}
 
-	// GeneralsX @bugfix Android port 03/10/2026 The marker's session token can be close to its
-	// fifteen-minute expiry, or past it (the launcher's launch-time refresh failed, or the game sat
-	// in the main menu): renew it before connecting with it. If it cannot be renewed and is already
-	// dead, connecting would only be refused (HTTP 401 on the WebSocket upgrade): say so instead,
-	// and give the main menu back.
-	if (pAuthInterface != nullptr && pAuthInterface->SessionTokenExpiresWithin(60))
-	{
-		fprintf(stderr, "DEBUG-ONLINE: TryStartGeneralsOnline -- session token (nearly) expired, renewing first\n");
-		fflush(stderr);
-		pAuthInterface->RefreshToken([connect, pAuthInterface](bool bRenewed)
-			{
-				if (!bRenewed && pAuthInterface->SessionTokenExpiresWithin(0))
+			fprintf(stderr, "DEBUG-ONLINE: TryStartGeneralsOnline -- session ready, connecting the realtime channel\n");
+			fflush(stderr);
+			NGMP_OnlineServicesManager::GetInstance()->OnLogin(ELoginResult::Success, "", []()
 				{
-					fprintf(stderr, "DEBUG-ONLINE: TryStartGeneralsOnline -- session could not be renewed, not connecting\n");
+					// GeneralsX @feature Android port 11/07/2026 the real upstream
+					// WOLWelcomeMenu (ported from GeneralsOnlineDevelopmentTeam/
+					// GameClient) replaces our earlier hand-rolled GeneralsOnlineHome
+					// screen -- same entry point upstream's own MainMenu -> Online
+					// button flow uses.
+					fprintf(stderr, "DEBUG-ONLINE: OnLogin callback fired, pushing WOLWelcomeMenu.wnd\n");
 					fflush(stderr);
-					AbortGeneralsOnlineStart(true, nullptr);
-					return;
-				}
-				connect();
-			});
-	}
-	else
-	{
-		connect();
-	}
+					ClearGSMessageBoxes();
+					TheShell->push("Menus/WOLWelcomeMenu.wnd");
+				});
+		});
 
 	return true;
 #else

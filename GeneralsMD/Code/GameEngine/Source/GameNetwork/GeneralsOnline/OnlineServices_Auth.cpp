@@ -8,7 +8,6 @@
 #include "GameNetwork/GeneralsOnline/json.hpp"
 #include <algorithm>
 #include <chrono>
-#include <random>
 #if defined(_WIN32)
 #include <windows.h>
 #include <shellapi.h>
@@ -26,292 +25,215 @@
 #include <curl/curl.h>
 #include "GameClient/ClientInstance.h"
 
-enum class EAuthResponseResult : int
-{
-	CODE_INVALID = -1,
-	WAITING_USER_ACTION = 0,
-	SUCCEEDED = 1,
-	FAILED = 2
-};
-
-struct AuthResponse
-{
-	EAuthResponseResult result;
-	std::string session_token;
-	std::string refresh_token;
-	int64_t user_id = -1;
-	std::string display_name = "";
-	std::string ws_uri = "";
-
-	NLOHMANN_DEFINE_TYPE_INTRUSIVE(AuthResponse, result, session_token, refresh_token, user_id, display_name, ws_uri)
-};
-
-struct MOTDResponse
-{
-	std::string MOTD;
-
-	NLOHMANN_DEFINE_TYPE_INTRUSIVE(MOTDResponse, MOTD)
-};
-
-std::string GenerateGamecode()
-{
-#if defined(_DEBUG) && !defined(USE_TEST_ENV) && !defined(USE_DEBUG_ON_LIVE_SERVER)
-	return "ILOVECODE";
-#else
-	std::string result;
-	const char charset[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
-	const size_t max_index = sizeof(charset) - 1;
-
-	auto seed = std::chrono::system_clock::now().time_since_epoch().count();
-	std::mt19937 generator(seed);
-	std::uniform_int_distribution<> distribution(0, max_index - 1);
-
-	for (int i = 0; i < 32; ++i) {
-		result += charset[distribution(generator)];
-	}
-
-	return result;
-#endif
-}
-
+// GeneralsX @refactor Android port 01/01/2027 The message of the day came from the service, and
+// this backend has nowhere to keep one, so the GET is gone. What the function actually did for the
+// login flow is the second half of its old body: decide whether the session counts as signed in --
+// which needs the realtime socket to be up, since the lobby channel is joined over it -- and hand
+// the answer to whoever is waiting on it. Running it from here rather than from a request callback
+// means one fewer way for the login screen to sit waiting on something that will not answer.
 void NGMP_OnlineServices_AuthInterface::GoToDetermineNetworkCaps()
 {
-	// GET MOTD
-	std::string strURI = NGMP_OnlineServicesManager::GetAPIEndpoint("MOTD");
-	std::map<std::string, std::string> mapHeaders;
-	NGMP_OnlineServicesManager::GetInstance()->GetHTTPManager()->SendGETRequest(strURI.c_str(), EIPProtocolVersion::DONT_CARE, mapHeaders, [=](bool bSuccess, int statusCode, std::string strBody, HTTPRequest* pReq)
+	ELoginResult loginResult = ELoginResult::Success;
+
+	std::shared_ptr<WebSocket> pWS = NGMP_OnlineServicesManager::GetWebSocket();
+	if (pWS == nullptr || !pWS->IsConnected())
+	{
+		NetworkLog(ELogVerbosity::LOG_RELEASE, "[AUTH] The realtime channel is not up, the login did not complete");
+		loginResult = ELoginResult::Failed;
+	}
+
+	ClearGSMessageBoxes();
+
+	if (m_cb_LoginPendingCallback != nullptr)
+	{
+		m_cb_LoginPendingCallback(loginResult);
+	}
+}
+
+// GeneralsX @feature Android port 01/01/2027 Where a refresh token can be found, in the order the
+// two writers keep it. The Android launcher's session file comes first because it is the one that
+// rotates: the launcher renews on its own at launch, which leaves the engine's credentials file
+// holding a token Supabase has already spent, and that renewal is refused -- refresh tokens are
+// single use.
+bool NGMP_OnlineServices_AuthInterface::ReadStoredRefreshToken(std::string& outRefreshToken)
+{
+	outRefreshToken.clear();
+
+	if (GeneralsOnline_ReadStoredRefreshToken(outRefreshToken) && !outRefreshToken.empty())
+	{
+		return true;
+	}
+
+	return GetCredentials(outRefreshToken);
+}
+
+// GeneralsX @feature Android port 01/01/2027 Brings the device to a session the backend recognises
+// and an identity the lobby can use, then reports it. This is the whole sign-in: a stored session is
+// kept (renewed if it needs it), a device with none is given an anonymous account. Nothing here
+// touches the shell or the socket, so both the login screen (BeginLogin) and the Android start path
+// (TryStartGeneralsOnline) can run it and do their own thing with the answer.
+void NGMP_OnlineServices_AuthInterface::EnsureSession(std::function<void(bool bHaveSession)> onDone)
+{
+	std::string strRefreshToken;
+	if (!ReadStoredRefreshToken(strRefreshToken))
+	{
+		NetworkLog(ELogVerbosity::LOG_RELEASE, "[AUTH] No session stored on this device, signing in as an anonymous player");
+		AnonymousSignIn(onDone);
+		return;
+	}
+
+	// A token that is not near its expiry is used as it stands. Renewal is how a session is kept, not
+	// how one is proved, and a renewal that cannot reach the backend would otherwise cost the player
+	// their identity -- which, for an anonymous account, is gone for good.
+	if (!SessionTokenExpiresWithin(m_secondsBeforeExpiryToRefresh))
+	{
+		FetchOwnProfile(onDone);
+		return;
+	}
+
+	// bFatalOnFailure=false: this renewal is an attempt to keep an identity, not a live session being
+	// kept alive, so a refusal must not be reported as a lost session. See OnRefreshTokenFailed.
+	RefreshToken([this, onDone](bool bRenewed)
 		{
-			try
+			// Only a session that is actually dead is replaced. If the token still has time on it, the
+			// renewal failed for a reason the network can recover from, and the identity behind that
+			// token is worth more than a fresh anonymous one.
+			if (!bRenewed && SessionTokenExpiresWithin(0))
 			{
-				nlohmann::json jsonObject = nlohmann::json::parse(strBody);
-				MOTDResponse motdResp = jsonObject.get<MOTDResponse>();
-
-				NGMP_OnlineServicesManager::GetInstance()->ProcessMOTD(motdResp.MOTD.c_str());
-
-				ELoginResult loginResult = ELoginResult::Success;
-
-				// WS should be connected by this point
-				std::shared_ptr<WebSocket>  pWS = NGMP_OnlineServicesManager::GetWebSocket();
-				bool bWSConnected = pWS == nullptr ? false : pWS->IsConnected();
-				if (!bWSConnected)
-				{
-					loginResult = ELoginResult::Failed;
-				}
-
-				// NOTE: Don't need to get stats here, PopulatePlayerInfoWindows is called as part of going to MP...
-				// cache our local stats 
-				// 
-				// go to next screen
-				ClearGSMessageBoxes();
-
-				if (m_cb_LoginPendingCallback != nullptr)
-				{
-					m_cb_LoginPendingCallback(loginResult);
-				}
-
-
+				NetworkLog(ELogVerbosity::LOG_RELEASE, "[AUTH] The stored session could not be renewed, signing in as an anonymous player");
+				AnonymousSignIn(onDone);
+				return;
 			}
-			catch (...)
-			{
-				NetworkLog(ELogVerbosity::LOG_RELEASE, "MOTD: Failed to parse response");
 
-				// if MOTD was bad, still proceed, its a soft error
-				NGMP_OnlineServicesManager::GetInstance()->ProcessMOTD("Error retrieving MOTD");
+			FetchOwnProfile(onDone);
+		}, false);
+}
 
-				ELoginResult loginResult = ELoginResult::Success;
-
-				// WS should be connected by this point
-				std::shared_ptr<WebSocket>  pWS = NGMP_OnlineServicesManager::GetWebSocket();;
-				bool bWSConnected = pWS == nullptr ? false : pWS->IsConnected();
-				if (!bWSConnected)
-				{
-					loginResult = ELoginResult::Failed;
-				}
-
-				// NOTE: Don't need to get stats here, PopulatePlayerInfoWindows is called as part of going to MP...
-				// cache our local stats 
-				// 
-				// go to next screen
-				ClearGSMessageBoxes();
-
-				if (m_cb_LoginPendingCallback != nullptr)
-				{
-					m_cb_LoginPendingCallback(loginResult);
-				}
-			}
+// GeneralsX @refactor Android port 01/01/2027 Sign-in, which used to need a browser. The old flow
+// made up a code, opened playgenerals.online/login and asked CheckLogin once a second until a human
+// typed that code in the page; this backend has no website to type into. BeginLogin keeps its shape
+// -- no answer until the session is settled -- and completes the login with it.
+void NGMP_OnlineServices_AuthInterface::BeginLogin()
+{
+	EnsureSession([this](bool bHaveSession)
+		{
+			OnLoginComplete(bHaveSession ? ELoginResult::Success : ELoginResult::Failed, "");
 		});
 }
 
-void NGMP_OnlineServices_AuthInterface::BeginLogin()
+// GeneralsX @feature Android port 01/01/2027 POST /auth/v1/signup with the publishable key and no
+// identity at all, and Supabase creates an anonymous auth user, answering with the same session
+// shape a real sign-in returns. The trigger on auth.users (go_on_auth_user_created) gives the new
+// uid its profile row and its int64 user id in the same transaction, so the reply is enough to reach
+// the lobby. There is nothing to remember and nothing to leak: the refresh token IS the account,
+// which is why it is written to both stores below before anything else can need it.
+void NGMP_OnlineServices_AuthInterface::AnonymousSignIn(std::function<void(bool bSuccess)> cbOnDone)
 {
-	std::string strLoginURI = NGMP_OnlineServicesManager::GetAPIEndpoint("LoginWithToken");
-
-	std::string strRefreshToken;
-	bool bValidCreds = GetCredentials(strRefreshToken);
-	if (bValidCreds)
+	if (m_bSignInInFlight)
 	{
-		// login
-		std::map<std::string, std::string> mapHeaders;
+		if (cbOnDone != nullptr)
+		{
+			cbOnDone(false);
+		}
 
-		// GeneralsX @bugfix Android port 13/09/2026 reserved_0/1/2 retired
-		// upstream in favour of the three identity fields; see
-		// GeneralsOnline_AndroidGlue.h for where these values come from on
-		// a device that has none of the hardware they name.
-		std::string strMachineGuid, strMacAddr, strVolSerial;
-		GeneralsOnline_GetDeviceIdentity(strMachineGuid, strMacAddr, strVolSerial);
-
-		nlohmann::json j;
-		j["machine_guid"] = strMachineGuid;
-		j["mac_addr"] = strMacAddr;
-		j["vol_serial"] = strVolSerial;
-		j["exe_crc"] = TheGlobalData->m_exeCRC;
-		j["ini_crc"] = TheGlobalData->m_iniCRC;
-		std::string strPostData = j.dump();
-
-		// attach refresh token
-		mapHeaders["Authorization"] = "Bearer " + strRefreshToken;
-
-
-		NGMP_OnlineServicesManager::GetInstance()->GetHTTPManager()->SendPOSTRequest(strLoginURI.c_str(), EIPProtocolVersion::DONT_CARE, mapHeaders, strPostData.c_str(), [=](bool bSuccess, int statusCode, std::string strBody, HTTPRequest* pReq)
-			{
-				// if 4XX, just log in again
-				if (statusCode >= 400 && statusCode < 500)
-				{
-					if (statusCode == 423)
-					{
-						ClearGSMessageBoxes();
-						GSMessageBoxOk(TheGameText->fetch("GX:AccountBanned"), TheGameText->fetch("GX:BannedAppeal"), []()
-							{
-								TheShell->pop();
-							});
-						return;
-					}
-					else
-					{
-						NetworkLog(ELogVerbosity::LOG_RELEASE, "LOGIN: Login failed due to 4XX code, trying to re-auth");
-						DoReAuth();
-					}
-				}
-				else
-				{
-					try
-					{
-						nlohmann::json jsonObject = nlohmann::json::parse(strBody, nullptr, false, true);
-						AuthResponse authResp = jsonObject.get<AuthResponse>();
-
-						if (authResp.result == EAuthResponseResult::SUCCEEDED)
-						{
-							ClearGSMessageBoxes();
-							GSMessageBoxNoButtons(TheGameText->fetch("GX:LoggingIn"), TheGameText->fetch("GX:LoggedIn"), true);
-
-							NetworkLog(ELogVerbosity::LOG_RELEASE, "LOGIN: Logged in");
-							m_bWaitingLogin = false;
-
-							SaveCredentials(authResp.refresh_token.c_str());
-
-							// store data locally
-							m_strToken = authResp.session_token;
-							m_userID = authResp.user_id;
-							m_strDisplayName = authResp.display_name;
-
-							// trigger callback
-							OnLoginComplete(ELoginResult::Success, authResp.ws_uri.c_str());
-						}
-						else if (authResp.result == EAuthResponseResult::FAILED)
-						{
-							NetworkLog(ELogVerbosity::LOG_RELEASE, "LOGIN: Login failed, trying to re-auth");
-							DoReAuth();
-						}
-					}
-					catch (...)
-					{
-						NetworkLog(ELogVerbosity::LOG_RELEASE, "LOGIN: Resp parse failed, trying to re-auth");
-						DoReAuth();
-					}
-				}
-
-			}, nullptr);
+		return;
 	}
-	else
-	{
-		m_bWaitingLogin = true;
-		m_lastCheckCode = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
 
-		m_strCode = GenerateGamecode();
+	m_bSignInInFlight = true;
+	NetworkLog(ELogVerbosity::LOG_RELEASE, "[AUTH] Asking the backend for an anonymous account");
 
-#if defined(USE_TEST_ENV)
-		std::string strURI = std::format("https://www.playgenerals.online/login/?gamecode={}&client={}&env=test", m_strCode.c_str(), GENERALS_ONLINE_CLIENT_ID);
-#else
-		std::string strURI = std::format("https://www.playgenerals.online/login/?gamecode={}&client={}", m_strCode.c_str(), GENERALS_ONLINE_CLIENT_ID);
-#endif
+	const std::string strURI = NGMP_OnlineServicesManager::GetProjectURL("auth/v1/signup");
+	std::map<std::string, std::string> mapHeaders;
+	mapHeaders["apikey"] = NGMP_OnlineServicesManager::GetSupabaseAnonKey();
+	mapHeaders["Content-Type"] = "application/json";
 
-		ClearGSMessageBoxes();
-		GSMessageBoxCancel(TheGameText->fetch("GX:LoggingIn"), TheGameText->fetch("GX:ContinueInBrowser"), []()
+	nlohmann::json jsonRequest;
+	jsonRequest["data"] = nlohmann::json::object();
+	const std::string strPostData = jsonRequest.dump();
+
+	NGMP_OnlineServicesManager::GetInstance()->GetHTTPManager()->SendPOSTRequest(strURI.c_str(), EIPProtocolVersion::DONT_CARE, mapHeaders, strPostData.c_str(),
+		[this, cbOnDone](bool bSuccess, int statusCode, std::string strBody, HTTPRequest* pReq)
+		{
+			m_bSignInInFlight = false;
+
+			if (!bSuccess || statusCode < 200 || statusCode >= 300)
 			{
-                if (NGMP_OnlineServicesManager::GetInstance() != nullptr)
-                {
-                    NGMP_OnlineServicesManager::GetInstance()->SetPendingFullTeardown(EGOTearDownReason::USER_REQUESTED_SILENT);
-                }
+				// A 422 with "Anonymous sign-ins are disabled" is the usual one: the switch lives in
+				// the project's Auth providers, not in this client.
+				NetworkLog(ELogVerbosity::LOG_RELEASE, "[AUTH] Anonymous sign-in refused (HTTP %d): %s",
+					statusCode, strBody.substr(0, 256).c_str());
 
-				NGMP_OnlineServices_AuthInterface* pAuthInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_AuthInterface>();
-				if (pAuthInterface != nullptr)
+				if (cbOnDone != nullptr)
 				{
-					pAuthInterface->OnLoginComplete(ELoginResult::UserCancelled, "");
+					cbOnDone(false);
 				}
-			});
 
-#if defined(_WIN32) && (!defined(_DEBUG) || defined(USE_TEST_ENV) || defined(USE_DEBUG_ON_LIVE_SERVER))
-		ShellExecuteA(NULL, "open", strURI.c_str(), NULL, NULL, SW_SHOWNORMAL);
-#elif !defined(_WIN32)
-		// GeneralsX @bugfix Android port 10/07/2026 On Android the browser is
-		// already open and the login already in flight by the time the native
-		// engine ever calls BeginLogin -- the Android launcher (GeneralsOnlineActivity)
-		// owns code generation + browser launch + polling; the native engine
-		// picks up its finished session via the marker file it writes instead
-		// (see the Online-button wiring in MainMenuUtils.cpp). This ShellExecute
-		// path only matters on desktop builds where the game itself is the client.
-#endif
-			
+				return;
+			}
 
-			
-	}
+			nlohmann::json j = nlohmann::json::parse(strBody, nullptr, false);
+			const std::string strSession = (!j.is_discarded() && j.contains("access_token") && j["access_token"].is_string())
+				? j["access_token"].get<std::string>() : std::string();
+			const std::string strRefresh = (!j.is_discarded() && j.contains("refresh_token") && j["refresh_token"].is_string())
+				? j["refresh_token"].get<std::string>() : std::string();
+
+			if (strSession.empty() || strRefresh.empty())
+			{
+				NetworkLog(ELogVerbosity::LOG_RELEASE, "[AUTH] The anonymous sign-in reply carried no session to keep");
+
+				if (cbOnDone != nullptr)
+				{
+					cbOnDone(false);
+				}
+
+				return;
+			}
+
+			m_strToken = strSession;
+			SaveCredentials(strRefresh.c_str());
+			GeneralsOnline_StoreRenewedSession(strSession, strRefresh);
+			ScheduleTokenRefresh();
+			NetworkLog(ELogVerbosity::LOG_RELEASE, "[AUTH] Signed in as an anonymous player");
+
+			FetchOwnProfile(cbOnDone);
+		}, nullptr, -1, true /* no session exists yet, so the publishable key is the only credential */);
 }
 
-void NGMP_OnlineServices_AuthInterface::DoReAuth()
+// GeneralsX @feature Android port 01/01/2027 The session token does not say who the player is: its
+// subject claim is the auth uid, while every room in this backend is keyed by the bigint the profile
+// row was handed. go_whoami reads that id back for the caller's own uid, with the display name the
+// lobby lists show. cbOnDone says only whether the read worked -- finishing the login is the
+// caller's business (EnsureSession), because the Android path already has a socket to open too.
+void NGMP_OnlineServices_AuthInterface::FetchOwnProfile(std::function<void(bool bSuccess)> cbOnDone)
 {
-	NetworkLog(ELogVerbosity::LOG_RELEASE, "LOGIN: DoReAuth");
-	ClearGSMessageBoxes();
-    GSMessageBoxCancel(TheGameText->fetch("GX:LoggingIn"), TheGameText->fetch("GX:ContinueInBrowser"), []()
-        {
-            if (NGMP_OnlineServicesManager::GetInstance() != nullptr)
-            {
-                NGMP_OnlineServicesManager::GetInstance()->SetPendingFullTeardown(EGOTearDownReason::USER_REQUESTED_SILENT);
-            }
+	NGMP_OnlineServicesManager::PostRpc("go_whoami", nlohmann::json::object(),
+		[this, cbOnDone](bool bSuccess, int statusCode, nlohmann::json jsonBody)
+		{
+			if (!bSuccess || !jsonBody.is_object() || !jsonBody.contains("user_id") || !jsonBody["user_id"].is_number())
+			{
+				NetworkLog(ELogVerbosity::LOG_RELEASE, "[AUTH] The backend has no profile for this session (HTTP %d)", statusCode);
 
-            NGMP_OnlineServices_AuthInterface* pAuthInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_AuthInterface>();
-            if (pAuthInterface != nullptr)
-            {
-				pAuthInterface->OnLoginComplete(ELoginResult::UserCancelled , "");
-            }
-        });
+				if (cbOnDone != nullptr)
+				{
+					cbOnDone(false);
+				}
 
-	// do normal login flow, token is bad or expired etc
-	m_bWaitingLogin = true;
-	m_lastCheckCode = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
-	m_strCode = GenerateGamecode();
+				return;
+			}
 
-#if defined(USE_TEST_ENV)
-	std::string strURI = std::format("https://www.playgenerals.online/login/?gamecode={}&client={}&env=test", m_strCode.c_str(), GENERALS_ONLINE_CLIENT_ID);
-#else
-	std::string strURI = std::format("https://www.playgenerals.online/login/?gamecode={}&client={}", m_strCode.c_str(), GENERALS_ONLINE_CLIENT_ID);
-#endif
+			m_userID = jsonBody["user_id"].get<int64_t>();
+			if (jsonBody.contains("display_name") && jsonBody["display_name"].is_string())
+			{
+				m_strDisplayName = jsonBody["display_name"].get<std::string>();
+			}
 
-#if defined(_WIN32) && (!defined(_DEBUG) || defined(USE_TEST_ENV) || defined(USE_DEBUG_ON_LIVE_SERVER))
-	ShellExecuteA(NULL, "open", strURI.c_str(), NULL, NULL, SW_SHOWNORMAL);
-#elif !defined(_WIN32)
-	// GeneralsX @bugfix Android port 10/07/2026 see BeginLogin() above -- the
-	// Android launcher already owns the browser/code flow.
-#endif
+			NetworkLog(ELogVerbosity::LOG_RELEASE, "[AUTH] Playing as '%s' (id %lld)", m_strDisplayName.c_str(), (long long)m_userID);
+
+			if (cbOnDone != nullptr)
+			{
+				cbOnDone(true);
+			}
+		});
 }
 
 // GeneralsX @bugfix Android port 03/10/2026 Session renewal -- see OnlineServices_Auth.h and
@@ -402,6 +324,17 @@ void NGMP_OnlineServices_AuthInterface::OnRefreshTokenFailed(const char* szReaso
 		return;
 	}
 
+	// A renewal asked for by the sign-in path is one attempt at keeping an identity, not a live
+	// session losing its breath: the caller decides what to do instead of the session being torn
+	// down here. See BeginLogin.
+	if (!m_bFailureIsFatal)
+	{
+		m_nextRefreshRetryTime = -1;
+		m_nextTokenRefreshTime = -1;
+		m_currentRefreshAttempt = 0;
+		return;
+	}
+
 	NetworkLog(ELogVerbosity::LOG_RELEASE, "[AUTH] Session could not be renewed, ending the online session");
 	m_nextRefreshRetryTime = -1;
 	m_nextTokenRefreshTime = -1;
@@ -409,8 +342,34 @@ void NGMP_OnlineServices_AuthInterface::OnRefreshTokenFailed(const char* szReaso
 	NGMP_OnlineServicesManager::GetInstance()->SetPendingFullTeardown(EGOTearDownReason::AUTH_FAILED);
 }
 
-void NGMP_OnlineServices_AuthInterface::RefreshToken(std::function<void(bool bRenewed)> onDone)
+// GeneralsX @feature Android port 01/01/2027 Every refresh token this device has, most recent store
+// first. A renewal spends the token it sends, so the store that rotated is the only one that still
+// works and the other is refuse; trying them in order is what keeps a player who signed in on this
+// device, rather than handing them a new anonymous identity because the launcher wrote its file last.
+std::vector<std::string> NGMP_OnlineServices_AuthInterface::StoredRefreshTokens()
 {
+	std::vector<std::string> vecCandidates;
+
+	std::string strToken;
+	if (GeneralsOnline_ReadStoredRefreshToken(strToken) && !strToken.empty())
+	{
+		vecCandidates.push_back(strToken);
+	}
+
+	strToken.clear();
+	if (GetCredentials(strToken) && !strToken.empty()
+		&& std::find(vecCandidates.begin(), vecCandidates.end(), strToken) == vecCandidates.end())
+	{
+		vecCandidates.push_back(strToken);
+	}
+
+	return vecCandidates;
+}
+
+void NGMP_OnlineServices_AuthInterface::RefreshToken(std::function<void(bool bRenewed)> onDone, bool bFatalOnFailure)
+{
+	m_bFailureIsFatal = bFatalOnFailure;
+
 	if (m_bRefreshInFlight)
 	{
 		if (onDone) onDone(false);
@@ -418,8 +377,8 @@ void NGMP_OnlineServices_AuthInterface::RefreshToken(std::function<void(bool bRe
 	}
 
 	// Read every time: the launcher may have rotated it since the last renewal.
-	std::string strRefreshToken;
-	if (!GeneralsOnline_ReadStoredRefreshToken(strRefreshToken) || strRefreshToken.empty())
+	std::vector<std::string> vecCandidates = StoredRefreshTokens();
+	if (vecCandidates.empty())
 	{
 		NetworkLog(ELogVerbosity::LOG_RELEASE, "[AUTH] No refresh token stored, the session cannot be renewed");
 		m_nextTokenRefreshTime = -1;
@@ -428,24 +387,57 @@ void NGMP_OnlineServices_AuthInterface::RefreshToken(std::function<void(bool bRe
 		return;
 	}
 
+	RefreshTokenWith(vecCandidates, onDone);
+}
+
+// One renewal attempt with the first candidate token, falling through to the next store when the
+// backend says it is spent. Called by RefreshToken above and by itself.
+void NGMP_OnlineServices_AuthInterface::RefreshTokenWith(std::vector<std::string> vecCandidates, std::function<void(bool bRenewed)> onDone)
+{
+	const size_t nStores = vecCandidates.size();
+	const std::string strRefreshToken = vecCandidates.front();
+	vecCandidates.erase(vecCandidates.begin());
+
 	++m_currentRefreshAttempt;
 	m_nextRefreshRetryTime = -1;
 	m_nextTokenRefreshTime = -1;
 	m_bRefreshInFlight = true;
-	NetworkLog(ELogVerbosity::LOG_RELEASE, "[AUTH] Renewing the session token (attempt %d)", m_currentRefreshAttempt);
+	NetworkLog(ELogVerbosity::LOG_RELEASE, "[AUTH] Renewing the session token (attempt %d, stored session %zu of %zu)",
+		m_currentRefreshAttempt, nStores - vecCandidates.size(), nStores);
 
-	std::string strURI = NGMP_OnlineServicesManager::GetAPIEndpoint("RefreshToken");
+	// GeneralsX @refactor Android port 01/01/2027 Supabase's own token endpoint
+	// replaces the service's: POST auth/v1/token?grant_type=refresh_token with the
+	// token in the body. The apikey authorises the call rather than the session it is
+	// replacing -- that session may well be expired already -- so no bearer token goes
+	// out here, and Go rotates the refresh token on every success, which is why the
+	// pair is written back to the session file together below.
+	std::string strURI = NGMP_OnlineServicesManager::GetProjectURL("auth/v1/token?grant_type=refresh_token");
 	std::map<std::string, std::string> mapHeaders;
-	mapHeaders["Authorization"] = "Bearer " + strRefreshToken;
+	mapHeaders["apikey"] = NGMP_OnlineServicesManager::GetSupabaseAnonKey();
+	mapHeaders["Content-Type"] = "application/json";
 
-	NGMP_OnlineServicesManager::GetInstance()->GetHTTPManager()->SendPOSTRequest(strURI.c_str(), EIPProtocolVersion::DONT_CARE, mapHeaders, "",
+	nlohmann::json jsonRequest;
+	jsonRequest["refresh_token"] = strRefreshToken;
+	std::string strPostData = jsonRequest.dump();
+
+	NGMP_OnlineServicesManager::GetInstance()->GetHTTPManager()->SendPOSTRequest(strURI.c_str(), EIPProtocolVersion::DONT_CARE, mapHeaders, strPostData.c_str(),
 		[=](bool bSuccess, int statusCode, std::string strBody, HTTPRequest* pReq)
 		{
 			m_bRefreshInFlight = false;
 
-			if (statusCode == 423)
+			// A refused token is not a hiccup: it was rotated somewhere else, or the account is gone.
+			// Sending the same string again cannot work, so this is the one failure that moves on --
+			// to the other store this device has, and only then ends the session.
+			if (statusCode == 400 || statusCode == 401)
 			{
-				OnRefreshTokenFailed("account suspended (HTTP 423)", strBody, true);
+				if (!vecCandidates.empty())
+				{
+					NetworkLog(ELogVerbosity::LOG_RELEASE, "[AUTH] That refresh token was refused, trying the other session stored on this device");
+					RefreshTokenWith(vecCandidates, onDone);
+					return;
+				}
+
+				OnRefreshTokenFailed("refresh token refused", strBody, true);
 				if (onDone) onDone(false);
 				return;
 			}
@@ -459,13 +451,13 @@ void NGMP_OnlineServices_AuthInterface::RefreshToken(std::function<void(bool bRe
 			}
 
 			nlohmann::json j = nlohmann::json::parse(strBody, nullptr, false);
-			std::string strSession = (!j.is_discarded() && j.contains("session_token") && j["session_token"].is_string())
-				? j["session_token"].get<std::string>() : std::string();
+			std::string strSession = (!j.is_discarded() && j.contains("access_token") && j["access_token"].is_string())
+				? j["access_token"].get<std::string>() : std::string();
 			std::string strRefresh = (!j.is_discarded() && j.contains("refresh_token") && j["refresh_token"].is_string())
 				? j["refresh_token"].get<std::string>() : std::string();
 			if (strSession.empty())
 			{
-				OnRefreshTokenFailed("no session_token in the response", strBody, false);
+				OnRefreshTokenFailed("no access_token in the response", strBody, false);
 				if (onDone) onDone(false);
 				return;
 			}
@@ -473,8 +465,13 @@ void NGMP_OnlineServices_AuthInterface::RefreshToken(std::function<void(bool bRe
 			m_strToken = strSession;
 			m_currentRefreshAttempt = 0;
 			// The old refresh token is single use now: the new one must be on disk before anything
-			// else can need it, or the next renewal -- ours or the launcher's -- is refused.
-			if (!GeneralsOnline_StoreRenewedSession(strSession, strRefresh.empty() ? strRefreshToken : strRefresh))
+			// else can need it, or the next renewal -- ours or the launcher's -- is refused. Both
+			// stores are written, because either can be the one read back: the marker keeps the
+			// launcher's copy current, and the credentials file is all a build without a launcher
+			// sign-in screen has.
+			const std::string strKeepRefresh = strRefresh.empty() ? strRefreshToken : strRefresh;
+			SaveCredentials(strKeepRefresh.c_str());
+			if (!GeneralsOnline_StoreRenewedSession(strSession, strKeepRefresh))
 			{
 				NetworkLog(ELogVerbosity::LOG_RELEASE, "[AUTH] Session renewed, but writing it to the session file failed");
 			}
@@ -496,105 +493,22 @@ void NGMP_OnlineServices_AuthInterface::Tick()
 		}
 	}
 
-	if (m_bWaitingLogin)
-	{
-		const int64_t timeBetweenChecks = 1000;
-		int64_t currTime = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
-
-		if (currTime - m_lastCheckCode >= timeBetweenChecks)
-		{
-			m_lastCheckCode = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
-
-			// check again
-			std::string strURI = NGMP_OnlineServicesManager::GetAPIEndpoint("CheckLogin");
-			std::map<std::string, std::string> mapHeaders;
-
-			std::string strMachineGuid, strMacAddr, strVolSerial;
-			GeneralsOnline_GetDeviceIdentity(strMachineGuid, strMacAddr, strVolSerial);
-
-			nlohmann::json j;
-			j["code"] = m_strCode.c_str();
-			j["client_id"] = GENERALS_ONLINE_CLIENT_ID;
-			j["machine_guid"] = strMachineGuid;
-			j["mac_addr"] = strMacAddr;
-			j["vol_serial"] = strVolSerial;
-			j["exe_crc"] = TheGlobalData->m_exeCRC;
-            j["ini_crc"] = TheGlobalData->m_iniCRC;
-			std::string strPostData = j.dump();
-
-			NGMP_OnlineServicesManager::GetInstance()->GetHTTPManager()->SendPOSTRequest(strURI.c_str(), EIPProtocolVersion::DONT_CARE, mapHeaders, strPostData.c_str(), [=](bool bSuccess, int statusCode, std::string strBody, HTTPRequest* pReq)
-				{
-					try
-					{
-						if (statusCode == 423)
-						{
-							m_bWaitingLogin = false;
-							ClearGSMessageBoxes();
-							GSMessageBoxOk(TheGameText->fetch("GX:AccountBanned"), TheGameText->fetch("GX:BannedAppeal"), []()
-								{
-									TheShell->pop();
-								});
-							return;
-						}
-
-						nlohmann::json jsonObject = nlohmann::json::parse(strBody);
-						AuthResponse authResp = jsonObject.get<AuthResponse>();
-
-						// GeneralsX @bugfix Android port 02/10/2026 The auth reply carries the session and
-						// refresh tokens; players share these logs. Upstream dabb98b81.
-#if _DEBUG
-						NetworkLog(ELogVerbosity::LOG_RELEASE, "PageBody: %s", strBody.c_str());
-#endif
-						if (authResp.result == EAuthResponseResult::CODE_INVALID)
-						{
-							NetworkLog(ELogVerbosity::LOG_RELEASE, "LOGIN: Code didnt exist, trying again soon");
-						}
-						else if (authResp.result == EAuthResponseResult::WAITING_USER_ACTION)
-						{
-							NetworkLog(ELogVerbosity::LOG_RELEASE, "LOGIN: Waiting for user action");
-						}
-						else if (authResp.result == EAuthResponseResult::SUCCEEDED)
-						{
-							NetworkLog(ELogVerbosity::LOG_RELEASE, "LOGIN: Logged in");
-							m_bWaitingLogin = false;
-
-							SaveCredentials(authResp.refresh_token.c_str());
-
-							// store data locally
-							m_strToken = authResp.session_token;
-							m_userID = authResp.user_id;
-							m_strDisplayName = authResp.display_name;
-
-							// trigger callback
-							OnLoginComplete(ELoginResult::Success, authResp.ws_uri.c_str());
-						}
-						else if (authResp.result == EAuthResponseResult::FAILED)
-						{
-							NetworkLog(ELogVerbosity::LOG_RELEASE, "LOGIN: Login failed");
-							m_bWaitingLogin = false;
-
-							// trigger callback
-							OnLoginComplete(ELoginResult::Failed, "");
-						}
-					}
-					catch (...)
-					{
-
-					}
-
-				}, nullptr);
-		}
-	}
+// GeneralsX @refactor Android port 01/01/2027 The other half of this tick was the device-code
+// poll: once BeginLogin had handed a code to a browser it asked the service about it every second
+// until a human typed the code in. There is no such page any more and BeginLogin answers in one
+// request, so nothing here has to wait for anything -- keeping a live session renewed is all
+// Tick does.
 }
 
 void NGMP_OnlineServices_AuthInterface::OnLoginComplete(ELoginResult loginResult, const char* szWSAddr)
 {
 	if (loginResult == ELoginResult::Success)
 	{
-		// GeneralsX @bugfix Android port 11/07/2026 - Match upstream: notify the anticheat
-		// plugin interface of login. This is a no-op on the non-Windows stub (no real plugin
-		// is ever loaded on Android), kept for parity in case the server tracks this signal.
-		AnticheatPlugInterface::Authenticate();
+		// GeneralsX @refactor Android port 01/01/2027 AnticheatPlugInterface::Authenticate()
+		// is gone with the rest of the anti-cheat channel: it told the service that a
+		// signed-in player had loaded the plugin, and there is neither the plugin nor a
+		// service to report to. The client-side integrity checks (exe/ini CRC) are
+		// untouched and still run in LobbyInterface.
 
 		NGMP_OnlineServicesManager::GetInstance()->OnLogin(loginResult, szWSAddr, [=]() // wait for WS to connect
 			{
@@ -616,9 +530,21 @@ void NGMP_OnlineServices_AuthInterface::OnLoginComplete(ELoginResult loginResult
 
 void NGMP_OnlineServices_AuthInterface::LogoutOfMyAccount()
 {
-	std::string strURI = std::format("{}/{}", NGMP_OnlineServicesManager::GetAPIEndpoint("User"), m_userID);
-	std::map<std::string, std::string> mapHeaders;
-	NGMP_OnlineServicesManager::GetInstance()->GetHTTPManager()->SendDELETERequest(strURI.c_str(), EIPProtocolVersion::DONT_CARE, mapHeaders, "", nullptr);
+	// GeneralsX @refactor Android port 01/01/2027 The old call deleted the account row
+	// on the service. There is nothing to delete here that a player should want: the
+	// identity is an anonymous auth uid with a profile row, and removing it while a
+	// room still refers to it would leave the roster with a hole. Signing out is
+	// therefore local -- forget the session on this device, which is what the button
+	// has always looked like it does, and the next launch signs in as somebody new.
+	NetworkLog(ELogVerbosity::LOG_RELEASE, "[AUTH] Signing out of the online session on this device");
+
+	m_strToken.clear();
+	m_userID = -1;
+	m_strDisplayName = "NO_USER";
+	m_nextTokenRefreshTime = -1;
+	m_nextRefreshRetryTime = -1;
+	m_currentRefreshAttempt = 0;
+	m_bRefreshInFlight = false;
 
 	// delete local credentials cache
 	std::string strCredentialsCachePath = GetCredentialsFilePath();
@@ -627,11 +553,63 @@ void NGMP_OnlineServices_AuthInterface::LogoutOfMyAccount()
 	{
 		std::filesystem::remove(strCredentialsCachePath);
 	}
+
+	// GeneralsX @feature Android port 01/01/2027 That file is not the only copy. The session marker
+	// -- and, on a device with an older launcher, its preferences too -- hold the same refresh token,
+	// and Renewal reads those first, so clearing only the engine's own left the next launch signing
+	// the player straight back in as the identity they just logged out of.
+	if (!GeneralsOnline_ClearStoredSession())
+	{
+		NetworkLog(ELogVerbosity::LOG_RELEASE, "[AUTH] The stored session file could not be rewritten, this device may sign back in as the same player");
+	}
 }
 
-void NGMP_OnlineServices_AuthInterface::LoginAsSecondaryDevAccount()
+void NGMP_OnlineServices_AuthInterface::SetDisplayName(UnicodeString& strNewName, std::function<void(bool bSuccess)> cbOnDone)
 {
+	// GeneralsX @feature Android port 01/01/2027 A name is a column on the player's own
+	// profile row, not a session property the service remembered: go_set_display_name
+	// writes it and every lobby's next read carries it to the other members, so there
+	// is no rename message to broadcast. Applied locally on success because the roster
+	// shows the stored string, which the RPC truncates -- keeping the client's copy
+	// identical avoids displaying a name the room never sees.
+	std::string strNewNameUTF8 = to_utf8(strNewName.str());
+	if (strNewNameUTF8.empty())
+	{
+		if (cbOnDone != nullptr)
+		{
+			cbOnDone(false);
+		}
+		return;
+	}
 
+	nlohmann::json jsonArgs;
+	jsonArgs["p_name"] = strNewNameUTF8;
+
+	NGMP_OnlineServicesManager::PostRpc("go_set_display_name", jsonArgs,
+		[this, strNewNameUTF8, cbOnDone](bool bSuccess, int statusCode, nlohmann::json jsonBody)
+		{
+			std::string strStored = strNewNameUTF8;
+			if (bSuccess && jsonBody.is_string())
+			{
+				strStored = jsonBody.get<std::string>();
+			}
+
+			if (!bSuccess)
+			{
+				NetworkLog(ELogVerbosity::LOG_RELEASE, "[AUTH] Changing the display name failed (HTTP %d): %s",
+					statusCode, jsonBody.dump().substr(0, 256).c_str());
+			}
+			else
+			{
+				m_strDisplayName = strStored;
+				NetworkLog(ELogVerbosity::LOG_RELEASE, "[AUTH] Display name is now %s", strStored.c_str());
+			}
+
+			if (cbOnDone != nullptr)
+			{
+				cbOnDone(bSuccess);
+			}
+		});
 }
 
 void NGMP_OnlineServices_AuthInterface::SaveCredentials(const char* szRefreshToken)

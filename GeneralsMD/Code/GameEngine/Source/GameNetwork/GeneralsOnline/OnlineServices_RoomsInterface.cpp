@@ -1,5 +1,6 @@
 #include "GameNetwork/GeneralsOnline/NGMP_interfaces.h"
 #include "GameClient/GameText.h"
+#include <algorithm>
 #if defined(__ANDROID__) || defined(__linux__)
 #include <link.h>
 #endif
@@ -46,17 +47,17 @@ WebSocket::~WebSocket()
 
 int WebSocket::Ping()
 {
-	size_t sent;
-	CURLcode result = curl_ws_send(m_pCurlWS, "wsping", strlen("wsping"), &sent, 0,
-		CURLWS_PING);
+	// GeneralsX @feature Android port 01/01/2027 Supabase Realtime has no
+	// application-level PING/PONG pair; the Phoenix heartbeat on the "phoenix"
+	// topic is what proves the connection is still usable in both directions, and
+	// HandleInboundFrame stamps m_lastPong from its reply, so the timeout and
+	// reconnect logic below is unchanged. A raw WebSocket control frame would be
+	// answered by whatever terminates TLS rather than by the channel itself, so it
+	// proves less. Sent on the old one-second cadence.
+	std::string strFrame = std::format("[null,\"{}\",\"phoenix\",\"heartbeat\",{{}}]", NextPhoenixRef());
+	TransmitFrame(strFrame);
 
-	nlohmann::json j;
-	j["msg_id"] = EWebSocketMessageID::PING;
-	std::string strBody = j.dump();
-
-	Send(strBody.c_str());
-
-	return (int)result;
+	return 0;
 }
 
 
@@ -149,40 +150,14 @@ void WebSocket::Connect(const char* url, bool bIsReconnect, std::function<void(v
 	}
 }
 
-void WebSocket::SendData_RoomChatMessage(UnicodeString& msg, bool bIsAction)
-{
-	nlohmann::json j;
-	j["msg_id"] = EWebSocketMessageID::NETWORK_ROOM_CHAT_FROM_CLIENT;
-	j["message"] = to_utf8(msg.str());
-	j["action"] = bIsAction;
-	std::string strBody = j.dump(-1, 32, true);
-
-	Send(strBody.c_str());
-}
-
-void WebSocket::SendData_MarkReady(bool bReady)
-{
-	nlohmann::json j;
-	j["msg_id"] = EWebSocketMessageID::NETWORK_ROOM_MARK_READY;
-	j["ready"] = bReady;
-	std::string strBody = j.dump();
-
-	Send(strBody.c_str());
-}
-
-
-void WebSocket::SendData_JoinNetworkRoom(int roomID)
-{
-	nlohmann::json j;
-	j["msg_id"] = EWebSocketMessageID::NETWORK_ROOM_CHANGE_ROOM;
-	j["room"] = roomID;
-	std::string strBody = j.dump();
-
-	Send(strBody.c_str());
-}
-
 void WebSocket::Disconnect()
 {
+	// GeneralsX @refactor Android port 01/01/2027 Joining a lobby is a property of
+	// the socket, not of the player's intent, so it goes away with the socket. The
+	// bookkeeping is cleared above the connected guard: a reconnect re-joins from
+	// scratch (see Tick), and a stale join_ref handed to a new socket is refused.
+	LeaveRoomChannel();
+
 	if (!m_bConnected)
 	{
 		return;
@@ -218,19 +193,18 @@ void WebSocket::Send(const char* send_payload)
 
 	if (!m_bConnected)
 	{
-		// just queue it instead
+		// just queue it instead -- the engine-shaped body, so the frame can be
+		// built later with the join_ref of whichever channel we end up on.
 		m_vecQueuedOutboungMsgs.push_back(std::string(send_payload));
 
 		ReleaseLock();
 		return;
 	}
 
-	size_t sent;
-	CURLcode result = curl_ws_send(m_pCurlWS, send_payload, strlen(send_payload), &sent, 0, CURLWS_BINARY);
-
-	if (result != CURLE_OK)
+	std::string strFrame;
+	if (BuildBroadcastFrame(send_payload, &strFrame))
 	{
-		NetworkLog(ELogVerbosity::LOG_RELEASE, "curl_ws_send() failed: %s\n", curl_easy_strerror(result));
+		TransmitFrame(strFrame);
 	}
 
 	ReleaseLock();
@@ -271,16 +245,6 @@ public:
 	NLOHMANN_DEFINE_TYPE_INTRUSIVE(WebSocketMessage_MatchmakingAction_JoinPrearrangedLobby, msg_id, lobby_id)
 };
 
-
-class WebSocketMessage_RoomChatIncoming : public WebSocketMessageBase
-{
-public:
-	std::string message;
-	bool action;
-	bool admin;
-
-	NLOHMANN_DEFINE_TYPE_INTRUSIVE(WebSocketMessage_RoomChatIncoming, msg_id, message, action, admin)
-};
 
 class WebSocketMessage_Social_FriendChatMessage_Incoming : public WebSocketMessageBase
 {
@@ -431,6 +395,442 @@ static std::vector<std::vector<std::string>> GetLoadedModulesForProbe()
 }
 
 //static std::string strSignal = "str:1 ";
+// GeneralsX @feature Android port 01/01/2027
+// ===========================================================================
+// Phoenix framing for the Supabase Realtime transport, which replaces the
+// GeneralsOnline WebSocket protocol. A lobby's traffic is one private channel
+// named "room:<uuid>"; joining it is the step the database's row level security
+// evaluates, so a player who is not a member of the room is refused there rather
+// than filtered after the fact. Every frame is a JSON array
+// [join_ref, ref, topic, event, payload] -- the shape vsn=2.0.0 selects, checked
+// against the live project. Text frames, not MessagePack: the server relays
+// plain JSON and hands it back as text, which keeps both ends of this protocol
+// inside the JSON library the engine already carries.
+// ===========================================================================
+
+std::string WebSocket::NextPhoenixRef()
+{
+	++m_nextPhoenixRef;
+	return std::format("{}", m_nextPhoenixRef);
+}
+
+void WebSocket::TransmitFrame(const std::string& strFrame)
+{
+	if (strFrame.empty() || m_pCurlWS == nullptr)
+	{
+		return;
+	}
+
+	size_t sent = 0;
+	CURLcode result = curl_ws_send(m_pCurlWS, strFrame.c_str(), strFrame.length(), &sent, 0, CURLWS_TEXT);
+
+	if (result != CURLE_OK)
+	{
+		NetworkLog(ELogVerbosity::LOG_RELEASE, "curl_ws_send() failed: %s\n", curl_easy_strerror(result));
+	}
+}
+
+bool WebSocket::BuildBroadcastFrame(const char* szEngineMessage, std::string* strFrame)
+{
+	if (szEngineMessage == nullptr || strFrame == nullptr)
+	{
+		return false;
+	}
+
+	nlohmann::json jsonMessage;
+	try
+	{
+		jsonMessage = nlohmann::json::parse(szEngineMessage);
+	}
+	catch (const nlohmann::json::exception& jsonException)
+	{
+		NetworkLog(ELogVerbosity::LOG_RELEASE, "[NGMP] Unparsable outgoing message dropped: %s", jsonException.what());
+		return false;
+	}
+
+	// Nothing to push to until a channel is joined: a player outside every lobby
+	// has no one to talk to, and the lobby joins the channel on entry.
+	if (m_strRoomChannel.empty() || m_strChannelJoinRef.empty())
+	{
+		NetworkLog(ELogVerbosity::LOG_DEBUG, "[NGMP] Message dropped, no realtime channel joined");
+		return false;
+	}
+
+	nlohmann::json jsonBroadcast;
+	jsonBroadcast["type"] = "broadcast";
+	jsonBroadcast["event"] = NGMP_OnlineServicesManager::GX_REALTIME_EVENT;
+	jsonBroadcast["payload"] = jsonMessage;
+
+	nlohmann::json jsonFrameArray = {
+		m_strChannelJoinRef,
+		NextPhoenixRef(),
+		std::string(NGMP_OnlineServicesManager::GX_REALTIME_TOPIC_PREFIX) + m_strRoomChannel,
+		"broadcast",
+		jsonBroadcast
+	};
+
+	*strFrame = jsonFrameArray.dump();
+	return true;
+}
+
+void WebSocket::SendChannelJoin()
+{
+	if (m_strRoomChannel.empty() || !m_bConnected)
+	{
+		return;
+	}
+
+	int64_t currTime = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+	if (m_lastChannelJoinTry != -1 && currTime - m_lastChannelJoinTry < 2000)
+	{
+		// A refused join (kicked, room closed) must not turn into a retry storm;
+		// the lobby's own polling notices the room is gone and leaves it.
+		return;
+	}
+	m_lastChannelJoinTry = currTime;
+
+	NGMP_OnlineServices_AuthInterface* pAuthInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_AuthInterface>();
+	if (pAuthInterface == nullptr)
+	{
+		return;
+	}
+
+	std::string strRef = NextPhoenixRef();
+	m_strChannelJoinRef = strRef;
+	m_bChannelJoinPending = true;
+	m_bChannelJoined = false;
+
+	nlohmann::json jsonConfig;
+	jsonConfig["private"] = true;
+	// self:false is what makes the local echo below necessary; ack:true gets a
+	// phx_reply per push, so a refused publish is visible in the log instead of
+	// silently vanishing into a channel the player no longer belongs to.
+	jsonConfig["broadcast"] = { { "self", false }, { "ack", true } };
+
+	nlohmann::json jsonPayload;
+	jsonPayload["config"] = jsonConfig;
+	jsonPayload["access_token"] = pAuthInterface->GetAuthToken();
+
+	nlohmann::json jsonFrameArray = {
+		strRef, strRef,
+		std::string(NGMP_OnlineServicesManager::GX_REALTIME_TOPIC_PREFIX) + m_strRoomChannel,
+		"phx_join", jsonPayload
+	};
+
+	TransmitFrame(jsonFrameArray.dump());
+}
+
+void WebSocket::JoinRoomChannel(const std::string& strRoomID)
+{
+	if (strRoomID.empty())
+	{
+		return;
+	}
+
+	if (m_strRoomChannel == strRoomID && (m_bChannelJoined || m_bChannelJoinPending))
+	{
+		return;
+	}
+
+	m_strRoomChannel = strRoomID;
+	m_strChannelJoinRef.clear();
+	m_bChannelJoined = false;
+	m_bChannelJoinPending = false;
+	m_lastChannelJoinTry = -1;
+
+	NetworkLog(ELogVerbosity::LOG_RELEASE, "[NGMP] Joining realtime channel for room %s", strRoomID.c_str());
+
+	if (m_bConnected)
+	{
+		SendChannelJoin();
+	}
+}
+
+void WebSocket::LeaveRoomChannel()
+{
+	if (m_strRoomChannel.empty())
+	{
+		return;
+	}
+
+	// phx_leave is more than politeness: Realtime caches the channel's publish
+	// permission from the join-time policy check, so an open subscription can
+	// still send after the player stops being a member until it is closed.
+	if (m_bConnected && !m_strChannelJoinRef.empty())
+	{
+		nlohmann::json jsonFrameArray = {
+			m_strChannelJoinRef, NextPhoenixRef(),
+			std::string(NGMP_OnlineServicesManager::GX_REALTIME_TOPIC_PREFIX) + m_strRoomChannel,
+			"phx_leave", nlohmann::json::object()
+		};
+		TransmitFrame(jsonFrameArray.dump());
+	}
+
+	m_strRoomChannel.clear();
+	m_strChannelJoinRef.clear();
+	m_bChannelJoined = false;
+	m_bChannelJoinPending = false;
+}
+
+bool WebSocket::HandleInboundFrame(const nlohmann::json& jsonFrame, nlohmann::json* jsonEngineMessage)
+{
+	if (jsonEngineMessage == nullptr || !jsonFrame.is_array() || jsonFrame.size() < 5)
+	{
+		return false;
+	}
+
+	std::string strTopic = jsonFrame[2].is_string() ? jsonFrame[2].get<std::string>() : std::string();
+	std::string strEvent = jsonFrame[3].is_string() ? jsonFrame[3].get<std::string>() : std::string();
+	const nlohmann::json jsonPayload = jsonFrame.size() > 4 ? jsonFrame[4] : nlohmann::json::object();
+	std::string strRef = jsonFrame[1].is_string() ? jsonFrame[1].get<std::string>() : std::string();
+
+	int64_t currTime = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+
+	if (strEvent == "phx_reply")
+	{
+		std::string strStatus = jsonPayload.contains("status") && jsonPayload["status"].is_string()
+			? jsonPayload["status"].get<std::string>() : std::string();
+
+		if (strTopic == "phoenix")
+		{
+			// heartbeat ack -- the transport is alive.
+			m_lastPong = currTime;
+			return false;
+		}
+
+		if (!strRef.empty() && strRef == m_strChannelJoinRef)
+		{
+			if (strStatus == "ok")
+			{
+				m_bChannelJoined = true;
+				m_bChannelJoinPending = false;
+				m_lastPong = currTime;
+				NetworkLog(ELogVerbosity::LOG_RELEASE, "[NGMP] Realtime channel %s joined", strTopic.c_str());
+			}
+			else
+			{
+				std::string strReason;
+				if (jsonPayload.contains("response") && jsonPayload["response"].is_object()
+					&& jsonPayload["response"].contains("reason") && jsonPayload["response"]["reason"].is_string())
+				{
+					strReason = jsonPayload["response"]["reason"].get<std::string>();
+				}
+
+				// The database refused the join: not a member any more (kicked, or
+				// the room closed). The lobby poll sees the same thing and takes the
+				// player out; nothing here needs to retry.
+				m_bChannelJoined = false;
+				m_bChannelJoinPending = false;
+				NetworkLog(ELogVerbosity::LOG_RELEASE, "[NGMP] Realtime channel %s refused: %s", strTopic.c_str(), strReason.c_str());
+			}
+			return false;
+		}
+
+		if (strStatus != "ok")
+		{
+			// A push (broadcast) the server would not accept -- usually a message
+			// raced a channel we had just left.
+			NetworkLog(ELogVerbosity::LOG_RELEASE, "[NGMP] Realtime push on %s refused: %s", strTopic.c_str(), strStatus.c_str());
+		}
+		return false;
+	}
+
+	if (strEvent == "broadcast")
+	{
+		if (jsonPayload.is_object() && jsonPayload.contains("payload") && jsonPayload["payload"].is_object())
+		{
+			*jsonEngineMessage = jsonPayload["payload"];
+			return jsonEngineMessage->contains("msg_id");
+		}
+		return false;
+	}
+
+	if (strEvent == "phx_close")
+	{
+		m_bChannelJoined = false;
+		if (!m_strRoomChannel.empty())
+		{
+			// Closed underneath us (the room was shut, or the server recycled the
+			// channel) while the player is still in a lobby: re-join, which the
+			// policy either confirms or refuses.
+			m_bChannelJoinPending = true;
+			m_lastChannelJoinTry = -1;
+		}
+		return false;
+	}
+
+	if (strEvent == "phx_error")
+	{
+		m_bChannelJoined = false;
+		m_bChannelJoinPending = !m_strRoomChannel.empty();
+		m_lastChannelJoinTry = -1;
+		NetworkLog(ELogVerbosity::LOG_RELEASE, "[NGMP] Realtime channel %s errored", strTopic.c_str());
+		return false;
+	}
+
+	if (strEvent == "system")
+	{
+		std::string strMessage = jsonPayload.contains("message") && jsonPayload["message"].is_string()
+			? jsonPayload["message"].get<std::string>() : std::string();
+		NetworkLog(ELogVerbosity::LOG_RELEASE, "[NGMP] Realtime system notice: %s", strMessage.c_str());
+		return false;
+	}
+
+	return false;
+}
+
+void WebSocket::QueueLocalEcho(const nlohmann::json& jsonIncomingShaped)
+{
+	// Bounded: a player typing into a chat box generates a handful of messages,
+	// and anything that cannot be echoed within a few ticks of sending it is
+	// stale anyway.
+	if (m_vecLocalEchoMsgs.size() >= 32)
+	{
+		m_vecLocalEchoMsgs.erase(m_vecLocalEchoMsgs.begin());
+	}
+
+	m_vecLocalEchoMsgs.push_back(jsonIncomingShaped);
+}
+
+void WebSocket::DeliverLobbyChatMessage(nlohmann::json& jsonObject)
+{
+	WebSocketMessage_LobbyChatIncoming chatData;
+	if (!JSONGetAsObject(jsonObject, &chatData))
+	{
+		return;
+	}
+
+	NGMP_OnlineServices_LobbyInterface* pLobbyInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_LobbyInterface>();
+	if (pLobbyInterface == nullptr)
+	{
+		return;
+	}
+
+	int lobbySlot = -1;
+	auto lobbyMembers = pLobbyInterface->GetMembersListForCurrentRoom();
+	for (const auto& lobbyMember : lobbyMembers)
+	{
+		if (lobbyMember.user_id == chatData.user_id)
+		{
+			lobbySlot = lobbyMember.m_SlotIndex;
+			break;
+		}
+	}
+
+	UnicodeString unicodeStr(from_utf8(chatData.message).c_str());
+
+	// no admin chat in lobby
+	Color color = DetermineColorForChatMessage(EChatMessageType::CHAT_MESSAGE_TYPE_LOBBY, true, chatData.action, false, lobbySlot);
+
+	// GeneralsX @refactor Android port 01/01/2027 The lobby menu prints its chat box
+	// through the rooms interface and the game setup menu through the lobby
+	// interface; the old service had two kinds of chat to feed them, a lobby has one
+	// channel, so the line goes to whichever box is up. Both menus keep their own
+	// registration, which is what stops a line from being printed into a window that
+	// has already been torn down.
+	if (pLobbyInterface->m_OnChatCallback != nullptr)
+	{
+		pLobbyInterface->m_OnChatCallback(unicodeStr, color);
+	}
+
+	NGMP_OnlineServices_RoomsInterface* pRoomsInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_RoomsInterface>();
+	if (pRoomsInterface != nullptr && pRoomsInterface->m_OnChatCallback != nullptr)
+	{
+		pRoomsInterface->m_OnChatCallback(unicodeStr, color);
+	}
+}
+
+void WebSocket::DeliverFriendChatMessage(nlohmann::json& jsonObject)
+{
+	WebSocketMessage_Social_FriendChatMessage_Incoming chatData;
+	if (!JSONGetAsObject(jsonObject, &chatData))
+	{
+		return;
+	}
+
+	NGMP_OnlineServices_SocialInterface* pSocialInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_SocialInterface>();
+	if (pSocialInterface != nullptr)
+	{
+		UnicodeString unicodeStr(from_utf8(chatData.message).c_str());
+		pSocialInterface->OnChatMessage(chatData.source_user_id, chatData.target_user_id, unicodeStr);
+	}
+}
+
+void WebSocket::FinishMeshConnectivityCheck()
+{
+	if (m_cbOnConnectivityCheckComplete == nullptr)
+	{
+		m_vecMeshCheckPeers.clear();
+		m_meshCheckStartedAt = -1;
+		return;
+	}
+
+	NGMP_OnlineServices_AuthInterface* pAuthInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_AuthInterface>();
+	NGMP_OnlineServices_LobbyInterface* pLobbyInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_LobbyInterface>();
+	if (pAuthInterface == nullptr)
+	{
+		m_cbOnConnectivityCheckComplete = nullptr;
+		m_vecMeshCheckPeers.clear();
+		m_meshCheckStartedAt = -1;
+		return;
+	}
+
+	// The host's own links are part of the mesh too, and only it knows them.
+	MeshCheckPeer self;
+	self.userID = pAuthInterface->GetUserID();
+	self.bResponded = true;
+#if defined(GENERALS_ONLINE_ENABLE_P2P_TRANSPORT)
+	NetworkMesh* pMesh = pLobbyInterface != nullptr ? pLobbyInterface->GetNetworkMeshForLobby() : nullptr;
+	if (pMesh != nullptr)
+	{
+		for (auto& conn : pMesh->GetAllConnections())
+		{
+			if (conn.second.GetState() == EConnectionState::CONNECTED_DIRECT)
+			{
+				self.vecConnected.push_back(conn.first);
+			}
+			else if (conn.second.GetState() == EConnectionState::CONNECTING_DIRECT || conn.second.GetState() == EConnectionState::FINDING_ROUTE)
+			{
+				self.vecConnecting.push_back(conn.first);
+			}
+		}
+	}
+#else
+	(void)pLobbyInterface;
+#endif
+
+	std::vector<MeshCheckPeer> reports = m_vecMeshCheckPeers;
+	reports.push_back(self);
+
+	std::list<std::pair<int64_t, int64_t>> missingConnections;
+	for (const auto& from : reports)
+	{
+		for (const auto& to : reports)
+		{
+			if (from.userID == to.userID)
+			{
+				continue;
+			}
+
+			bool bLinked = std::find(from.vecConnected.begin(), from.vecConnected.end(), to.userID) != from.vecConnected.end();
+			if (!bLinked)
+			{
+				missingConnections.push_back(std::make_pair(from.userID, to.userID));
+			}
+		}
+	}
+
+	bool bMeshComplete = missingConnections.empty();
+	NetworkLog(ELogVerbosity::LOG_RELEASE, "[MESH CHECK] Complete: %s, missing pairs: %d", bMeshComplete ? "yes" : "no", (int)missingConnections.size());
+
+	std::function<void(bool, std::list<std::pair<int64_t, int64_t>>)> cb = m_cbOnConnectivityCheckComplete;
+	m_cbOnConnectivityCheckComplete = nullptr;
+	m_vecMeshCheckPeers.clear();
+	m_meshCheckStartedAt = -1;
+
+	cb(bMeshComplete, missingConnections);
+}
+
 void WebSocket::Tick()
 {
     if (!AcquireLock())
@@ -513,6 +913,19 @@ void WebSocket::Tick()
 		m_lastPing = currTime;
 		Ping();
 	};
+
+	// GeneralsX @feature Android port 01/01/2027 A peer that left takes its mesh
+	// report with it, and if the transport died mid-check nothing more will ever
+	// arrive. Settle the check on the clock as well as on the last report, above
+	// the connected guard below, so a host's start is never held by a silence.
+	if (m_meshCheckStartedAt != -1)
+	{
+		int64_t checkTime = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+		if (checkTime - m_meshCheckStartedAt >= m_timeMeshCheckTimeout)
+		{
+			FinishMeshConnectivityCheck();
+		}
+	}
 
     int numReqs = 0;
     curl_multi_perform(m_pMulti, &numReqs);
@@ -638,6 +1051,19 @@ void WebSocket::Tick()
                         // connecting is as good as a pong
                         m_lastPong = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
 
+                        // GeneralsX @feature Android port 01/01/2027 a new transport
+                        // is not a member of anything yet: the Phoenix channel join is
+                        // what the database's row level security evaluates, so this
+                        // reconnect has to re-join the lobby it was in (if any) before
+                        // the connection is of any use to the player.
+                        if (!m_strRoomChannel.empty())
+                        {
+                            m_bChannelJoined = false;
+                            m_bChannelJoinPending = false;
+                            m_lastChannelJoinTry = -1;
+                            SendChannelJoin();
+                        }
+
                         // GeneralsX @bugfix Android port 10/07/2026 this used
                         // to fire unconditionally, even in the m->data.result
                         // != CURLE_OK branch above -- so a connection that
@@ -666,18 +1092,57 @@ void WebSocket::Tick()
         return;
     }
 
-	// send anything we have buffered (e.g. things that were queued while not connected)
-	for (std::string& strPayload : m_vecQueuedOutboungMsgs)
+	// GeneralsX @feature Android port 01/01/2027 A join requested while the
+	// transport was down (entering a lobby on a dropped link) goes out now.
+	if (m_bChannelJoinPending && !m_bChannelJoined)
 	{
-        size_t sent;
-        CURLcode result = curl_ws_send(m_pCurlWS, strPayload.c_str(), strPayload.length(), &sent, 0, CURLWS_BINARY);
-
-        if (result != CURLE_OK)
-        {
-            NetworkLog(ELogVerbosity::LOG_RELEASE, "curl_ws_send() failed: %s\n", curl_easy_strerror(result));
-        }
+		SendChannelJoin();
 	}
-	m_vecQueuedOutboungMsgs.clear();
+
+	// send anything we have buffered (e.g. things that were queued while not connected)
+	// GeneralsX @refactor Android port 01/01/2027 these are engine messages, not
+	// frames: a Phoenix push carries the channel's join_ref, which a reconnect
+	// changes, so each is wrapped at the moment it actually goes out. Swapping the
+	// queue out first keeps Send() re-queueing into the vector being iterated from
+	// ever looping.
+	std::vector<std::string> vecQueuedMsgs;
+	vecQueuedMsgs.swap(m_vecQueuedOutboungMsgs);
+	for (std::string& strPayload : vecQueuedMsgs)
+	{
+		Send(strPayload.c_str());
+	}
+
+	// GeneralsX @feature Android port 01/01/2027 Deliver one locally echoed
+	// message per tick. The channel is joined with self:false, so a player's own
+	// chat never comes back to them the way the old service echoed it, and the
+	// lobby menus print chat on receipt rather than on send. Same code path as an
+	// incoming frame, so what the sender sees matches what the room sees.
+	if (!m_vecLocalEchoMsgs.empty())
+	{
+		nlohmann::json jsonEcho = m_vecLocalEchoMsgs.front();
+		m_vecLocalEchoMsgs.erase(m_vecLocalEchoMsgs.begin());
+
+		EWebSocketMessageID echoID = EWebSocketMessageID::UNKNOWN;
+		if (jsonEcho.contains("msg_id") && jsonEcho["msg_id"].is_number_integer())
+		{
+			echoID = (EWebSocketMessageID) jsonEcho["msg_id"].get<int>();
+		}
+
+		switch (echoID)
+		{
+		case EWebSocketMessageID::LOBBY_CHAT_FROM_SERVER:
+			DeliverLobbyChatMessage(jsonEcho);
+			break;
+
+		case EWebSocketMessageID::SOCIAL_FRIEND_CHAT_MESSAGE_SERVER_TO_CLIENT:
+			DeliverFriendChatMessage(jsonEcho);
+			break;
+
+		default:
+			NetworkLog(ELogVerbosity::LOG_RELEASE, "[NGMP] Unexpected local echo of message %d", (int) echoID);
+			break;
+		}
+	}
 
 	// do recv
 	size_t rlen = 0;
@@ -741,6 +1206,33 @@ void WebSocket::Tick()
 
 						if (bDeserializedOK)
 						{
+							// GeneralsX @feature Android port 01/01/2027 what arrived is a
+							// Phoenix frame -- [join_ref, ref, topic, event, payload] -- and
+							// the engine's own message is the payload of the channel
+							// broadcast inside it. Control frames (the join result, the
+							// heartbeat ack, channel close) are settled in HandleInboundFrame
+							// and hand nothing back, so the switch below only ever sees
+							// messages it knows.
+							if (jsonObject.is_array())
+							{
+								nlohmann::json jsonEngineMessage;
+								bDeserializedOK = HandleInboundFrame(jsonObject, &jsonEngineMessage);
+
+								if (bDeserializedOK)
+								{
+									jsonObject = jsonEngineMessage;
+								}
+							}
+							else
+							{
+								// Not a Phoenix frame: nothing on this transport speaks
+								// anything else, and guessing would be worse than dropping it.
+								bDeserializedOK = false;
+							}
+						}
+
+						if (bDeserializedOK)
+						{
 							if (jsonObject.contains("msg_id"))
 							{
 								WebSocketMessageBase msgDetails;
@@ -753,48 +1245,26 @@ void WebSocket::Tick()
 									switch (msgID)
 									{
 
-									case EWebSocketMessageID::PONG:
-									{
-										int64_t currTime = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
-										m_lastPong = currTime;
-									}
-									break;
-
-									case EWebSocketMessageID::NETWORK_ROOM_CHAT_FROM_SERVER:
-									{
-										WebSocketMessage_RoomChatIncoming chatData;
-										bool bParsed = JSONGetAsObject(jsonObject, &chatData);
-
-										if (bParsed)
-										{
-											UnicodeString unicodeStr(from_utf8(chatData.message).c_str());
-
-											Color color = DetermineColorForChatMessage(EChatMessageType::CHAT_MESSAGE_TYPE_NETWORK_ROOM, true, chatData.action, chatData.admin);
-
-											NGMP_OnlineServices_RoomsInterface* pRoomsInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_RoomsInterface>();
-											if (pRoomsInterface != nullptr && pRoomsInterface->m_OnChatCallback != nullptr)
-											{
-												pRoomsInterface->m_OnChatCallback(unicodeStr, color);
-											}
-										}
-									}
-									break;
-
+									// GeneralsX @refactor Android port 01/01/2027 the chat cases now
+									// share their bodies with the local echo (see Deliver* above); the
+									// service's PONG is gone with the service, the heartbeat ack in
+									// HandleInboundFrame is what keeps m_lastPong fresh.
 									case EWebSocketMessageID::SOCIAL_FRIEND_CHAT_MESSAGE_SERVER_TO_CLIENT:
 									{
-										WebSocketMessage_Social_FriendChatMessage_Incoming chatData;
-										bool bParsed = JSONGetAsObject(jsonObject, &chatData);
-
-										if (bParsed)
+										// GeneralsX @feature Android port 01/01/2027 a channel reaches
+										// every member of the lobby, so a private message is addressed
+										// here and dropped by anyone it was not meant for -- the service
+										// used to route it instead.
+										if (jsonObject.contains("target_user_id") && jsonObject["target_user_id"].is_number_integer())
 										{
-											UnicodeString unicodeStr(from_utf8(chatData.message).c_str());
-
-											NGMP_OnlineServices_SocialInterface* pSocialInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_SocialInterface>();
-											if (pSocialInterface != nullptr)
+											NGMP_OnlineServices_AuthInterface* pAuthInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_AuthInterface>();
+											if (pAuthInterface != nullptr && jsonObject["target_user_id"].get<int64_t>() != pAuthInterface->GetUserID())
 											{
-												pSocialInterface->OnChatMessage(chatData.source_user_id, chatData.target_user_id, unicodeStr);
+												break;
 											}
 										}
+
+										DeliverFriendChatMessage(jsonObject);
 									}
 									break;
 
@@ -906,14 +1376,13 @@ void WebSocket::Tick()
 									}
 									break;
 
-									case EWebSocketMessageID::FULL_MESH_CONNECTIVITY_CHECK_RESPONSE:
+										// GeneralsX @feature Android port 01/01/2027 The whole-mesh connectivity check
+										// used to be arbitrated by the service: it asked every client, collected the
+										// reports and answered the host with the pairs that could not talk. The lobby
+										// channel reaches everyone instead, so the host asks over the channel, collects
+										// the replies itself (see FinishMeshConnectivityCheck) and answers itself.
+									case EWebSocketMessageID::FULL_MESH_CONNECTIVITY_CHECK_HOST_REQUESTS_BEGIN:
 									{
-										// GeneralsX @bugfix Android port 02/10/2026 Echo the check's id and attempt.
-										// Without them the service files the reply as a legacy client's, counts it
-										// for the first attempt only, and turns off the retry attempt for the whole
-										// lobby (FullMeshCheckProtocol.ShouldRetry): one slow link was a failed start
-										// in any lobby with this client in it. Also report the peers still
-										// negotiating, so the service waits for them (upstream 7fa4893be).
 										int64_t meshCheckID = 0;
 										int meshCheckAttempt = 0;
 										if (jsonObject.contains("mesh_check_id") && jsonObject["mesh_check_id"].is_number_integer())
@@ -925,7 +1394,12 @@ void WebSocket::Tick()
 											meshCheckAttempt = jsonObject["attempt"].get<int>();
 										}
 
-										// respond with our state
+										NGMP_OnlineServices_AuthInterface* pAuthInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_AuthInterface>();
+										if (pAuthInterface == nullptr)
+										{
+											break;
+										}
+
 										std::vector<int64_t> connectivityMap;
 										std::vector<int64_t> connectingMap;
 										NetworkMesh* pMesh = nullptr;
@@ -937,41 +1411,38 @@ void WebSocket::Tick()
 
 										// GeneralsX @bugfix Android port 10/07/2026 P2P transport (NetworkMesh,
 										// Valve GameNetworkingSockets) is deferred -- see NGMP_include.h. pMesh
-										// is always null in this build, so this whole-mesh connectivity report
-										// has nothing to report; skip the body instead of compiling calls
-										// against the (deliberately incomplete) NetworkMesh type.
+										// is always null in a build without it, so this report has nothing to
+										// report; the host then sees an empty map, which is what it needs to know.
 #if defined(GENERALS_ONLINE_ENABLE_P2P_TRANSPORT)
 										if (pMesh != nullptr)
 										{
 											for (auto& conn : pMesh->GetAllConnections())
 											{
-												int64_t userID = conn.first;
-												PlayerConnection& playerConn = conn.second;
+																					int64_t userID = conn.first;
+																					PlayerConnection& playerConn = conn.second;
 
-												if (playerConn.GetState() == EConnectionState::CONNECTED_DIRECT)
-												{
-													// NOTE: Useful for testing
-													//if (userID != 1)
-													{
-														connectivityMap.push_back(userID);
-													}
-												}
-												else if (playerConn.GetState() == EConnectionState::CONNECTING_DIRECT || playerConn.GetState() == EConnectionState::FINDING_ROUTE)
-												{
-													// still negotiating: lets the service hold off restarting it
-													connectingMap.push_back(userID);
-												}
+																					if (playerConn.GetState() == EConnectionState::CONNECTED_DIRECT)
+																					{
+																															connectivityMap.push_back(userID);
+																					}
+																					else if (playerConn.GetState() == EConnectionState::CONNECTING_DIRECT || playerConn.GetState() == EConnectionState::FINDING_ROUTE)
+																					{
+																															// still negotiating: lets the host hold off restarting the check
+																															connectingMap.push_back(userID);
+																					}
 											}
 										}
 #else
 										(void)pMesh;
 #endif
 
-										// send response
+										// Tag the reply with who is answering: on a shared channel the host cannot
+										// otherwise tell one peer's report from another's.
 										nlohmann::json j;
 										j["msg_id"] = EWebSocketMessageID::FULL_MESH_CONNECTIVITY_CHECK_RESPONSE;
 										j["mesh_check_id"] = meshCheckID;
 										j["attempt"] = meshCheckAttempt;
+										j["responder_user_id"] = pAuthInterface->GetUserID();
 										j["connectivity_map"] = connectivityMap;
 										j["connecting_map"] = connectingMap;
 										std::string strBody = j.dump();
@@ -980,52 +1451,64 @@ void WebSocket::Tick()
 										break;
 									}
 
-									case EWebSocketMessageID::FULL_MESH_CONNECTIVITY_CHECK_RESPONSE_COMPLETE_TO_HOST:
+									case EWebSocketMessageID::FULL_MESH_CONNECTIVITY_CHECK_RESPONSE:
 									{
-										// all checks are done, process start for host
-
-										bool bMeshComplete = false;
-
-										try
+										NGMP_OnlineServices_LobbyInterface* pLobbyInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_LobbyInterface>();
+										if (pLobbyInterface == nullptr || !pLobbyInterface->IsHost() || m_cbOnConnectivityCheckComplete == nullptr || m_vecMeshCheckPeers.empty())
 										{
-											jsonObject["mesh_complete"].get_to(bMeshComplete);
-
-											std::list<std::pair<int64_t, int64_t>> missingConnections;
-											if (!bMeshComplete)
-											{
-												NetworkLog(ELogVerbosity::LOG_RELEASE, "[FULL_MESH_CONNECTIVITY_CHECK_RESPONSE_COMPLETE_TO_HOST] Mesh is not complete for someone");
-												for (const auto& missingConnectionEntryIter : jsonObject["missing_connections"])
-												{
-													int64_t source_user_id = -1;
-													int64_t target_user_id = -1;
-
-													missingConnectionEntryIter["source_user_id"].get_to(source_user_id);
-													missingConnectionEntryIter["target_user_id"].get_to(target_user_id);
-
-													missingConnections.push_back(std::make_pair(source_user_id, target_user_id));
-												}
-											}
-											else
-											{
-												NetworkLog(ELogVerbosity::LOG_RELEASE, "[FULL_MESH_CONNECTIVITY_CHECK_RESPONSE_COMPLETE_TO_HOST] Mesh is fully complete");
-											}
-
-											// invoke callback
-											if (m_cbOnConnectivityCheckComplete != nullptr)
-											{
-												m_cbOnConnectivityCheckComplete(bMeshComplete, missingConnections);
-											}
-
-											m_cbOnConnectivityCheckComplete = NULL;
-										}
-										catch (...)
-										{
-											NetworkLog(ELogVerbosity::LOG_RELEASE, "[FULL_MESH_CONNECTIVITY_CHECK_RESPONSE_COMPLETE_TO_HOST] Error processing response");
+											// not the host, or no check running: the report was for the host alone.
 											break;
 										}
 
+										int64_t meshCheckID = 0;
+										int64_t responderID = -1;
+										std::vector<int64_t> connectivityMap;
+										std::vector<int64_t> connectingMap;
+
+										if (jsonObject.contains("mesh_check_id") && jsonObject["mesh_check_id"].is_number_integer())
+										{
+											meshCheckID = jsonObject["mesh_check_id"].get<int64_t>();
+										}
+										if (meshCheckID != m_meshCheckID)
+										{
+											NetworkLog(ELogVerbosity::LOG_RELEASE, "[MESH CHECK] Stale report (check %lld, current %lld)", meshCheckID, m_meshCheckID);
+											break;
+										}
+										if (jsonObject.contains("responder_user_id") && jsonObject["responder_user_id"].is_number_integer())
+										{
+											responderID = jsonObject["responder_user_id"].get<int64_t>();
+										}
+										if (jsonObject.contains("connectivity_map") && jsonObject["connectivity_map"].is_array())
+										{
+											jsonObject["connectivity_map"].get_to(connectivityMap);
+										}
+										if (jsonObject.contains("connecting_map") && jsonObject["connecting_map"].is_array())
+										{
+											jsonObject["connecting_map"].get_to(connectingMap);
+										}
+
+										bool bAllIn = true;
+										for (auto& peer : m_vecMeshCheckPeers)
+										{
+											if (peer.userID == responderID)
+											{
+																					peer.bResponded = true;
+																					peer.vecConnected = connectivityMap;
+																					peer.vecConnecting = connectingMap;
+											}
+											if (!peer.bResponded)
+											{
+																					bAllIn = false;
+											}
+										}
+
+										if (bAllIn)
+										{
+											FinishMeshConnectivityCheck();
+										}
 										break;
 									}
+
 
 									case EWebSocketMessageID::NETWORK_CONNECTION_START_SIGNALLING:
 									{
@@ -1125,6 +1608,18 @@ void WebSocket::Tick()
 										WebSocketMessage_NetworkSignal signalData;
 										bool bParsed = JSONGetAsObject(jsonObject, &signalData);
 
+										// GeneralsX @feature Android port 01/01/2027 The service delivered a
+										// signal to its target only; a lobby channel carries everything to
+										// everyone, so handing another peer's ICE candidate to our own mesh
+										// would break the connection it was meant for.
+										NGMP_OnlineServices_AuthInterface* pAuthInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_AuthInterface>();
+										if (pAuthInterface != nullptr && signalData.target_user_id != -1
+											&& signalData.target_user_id != pAuthInterface->GetUserID())
+										{
+											NetworkLog(ELogVerbosity::LOG_DEBUG, "[SIGNAL] Not addressed to us (%lld), ignoring", signalData.target_user_id);
+											break;
+										}
+
 										if (bParsed)
 										{
 											NetworkLog(ELogVerbosity::LOG_RELEASE, "[SIGNAL] Signal User: %lld!", signalData.target_user_id);
@@ -1136,68 +1631,7 @@ void WebSocket::Tick()
 
 									case EWebSocketMessageID::LOBBY_CHAT_FROM_SERVER:
 									{
-										WebSocketMessage_LobbyChatIncoming chatData;
-										bool bParsed = JSONGetAsObject(jsonObject, &chatData);
-
-										if (bParsed)
-										{
-											UnicodeString unicodeStr(from_utf8(chatData.message).c_str());
-
-											NGMP_OnlineServices_LobbyInterface* pLobbyInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_LobbyInterface>();
-											if (pLobbyInterface != nullptr)
-											{
-												int lobbySlot = -1;
-												auto lobbyMembers = pLobbyInterface->GetMembersListForCurrentRoom();
-												for (const auto& lobbyMember : lobbyMembers)
-												{
-													if (lobbyMember.user_id == chatData.user_id)
-													{
-														lobbySlot = lobbyMember.m_SlotIndex;
-														break;
-													}
-												}
-
-												// no admin chat in lobby
-												Color color = DetermineColorForChatMessage(EChatMessageType::CHAT_MESSAGE_TYPE_LOBBY, true, chatData.action, false, lobbySlot);
-
-												if (pLobbyInterface->m_OnChatCallback != nullptr)
-												{
-													pLobbyInterface->m_OnChatCallback(unicodeStr, color);
-												}
-											}
-										}
-									}
-									break;
-
-									case EWebSocketMessageID::NETWORK_ROOM_MEMBER_LIST_UPDATE:
-									{
-										std::unordered_map<uint64_t, NetworkRoomMember> mapMembers;
-										for (const auto& playerEntryIter : jsonObject["members"])
-										{
-											NetworkRoomMember newMember;
-											playerEntryIter["UserID"].get_to(newMember.user_id);
-											playerEntryIter["Name"].get_to(newMember.display_name);
-											playerEntryIter["IsAdmin"].get_to(newMember.m_bIsAdmin);
-
-											mapMembers.emplace(newMember.user_id, newMember);
-										}
-
-                                        NGMP_OnlineServices_RoomsInterface* pRoomsInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_RoomsInterface>();
-                                        if (pRoomsInterface != nullptr)
-                                        {
-                                            pRoomsInterface->OnRosterUpdated(mapMembers);
-                                        }
-									}
-									break;
-
-									case EWebSocketMessageID::LOBBY_CURRENT_LOBBY_UPDATE:
-									{
-										// re-get the room info as it is stale
-										NGMP_OnlineServices_LobbyInterface* pLobbyInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_LobbyInterface>();
-										if (pLobbyInterface != nullptr)
-										{
-											pLobbyInterface->UpdateRoomDataCache(nullptr);
-										}
+										DeliverLobbyChatMessage(jsonObject);
 									}
 									break;
 
@@ -1235,17 +1669,6 @@ void WebSocket::Tick()
 										j["resp"] = GetLoadedModulesForProbe();
 										std::string strBody = j.dump();
 										Send(strBody.c_str());
-									}
-									break;
-
-									case EWebSocketMessageID::NETWORK_ROOM_LOBBY_LIST_UPDATE:
-									{
-										// re-get the room info as it is stale
-										NGMP_OnlineServices_LobbyInterface* pLobbyInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_LobbyInterface>();
-										if (pLobbyInterface != nullptr)
-										{
-											pLobbyInterface->SetLobbyListDirty();
-										}
 									}
 									break;
 
@@ -1426,8 +1849,15 @@ NGMP_OnlineServices_RoomsInterface::NGMP_OnlineServices_RoomsInterface()
 
 void NGMP_OnlineServices_RoomsInterface::GetRoomList(std::function<void(void)> cb)
 {
+	// GeneralsX @refactor Android port 01/01/2027 Group rooms were a GeneralsOnline
+	// idea: service-side chat rooms the player sat in, which also filtered the game
+	// list. This backend has one realtime channel per lobby and no room to be in
+	// before joining one, so there is nothing to list. Empty is the honest answer and
+	// what the menu already showed whenever the old request failed.
 	m_vecRooms.clear();
-    	// Cache our buddies on lobby list
+	m_CurrentRoomID = -1;
+
+	// Cache our buddies on lobby list
 	NGMP_OnlineServices_SocialInterface* pSocialInterface =
 		NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_SocialInterface>();
 	if (pSocialInterface != nullptr)
@@ -1435,78 +1865,11 @@ void NGMP_OnlineServices_RoomsInterface::GetRoomList(std::function<void(void)> c
 		pSocialInterface->GetFriendsList(false, nullptr);
 	}
 
-	std::string strURI = NGMP_OnlineServicesManager::GetAPIEndpoint("Rooms");
-	std::map<std::string, std::string> mapHeaders;
-
-	NGMP_OnlineServicesManager::GetInstance()->GetHTTPManager()->SendGETRequest(strURI.c_str(), EIPProtocolVersion::DONT_CARE, mapHeaders, [=](bool bSuccess, int statusCode, std::string strBody, HTTPRequest* pReq)
-		{
-			try
-			{
-				nlohmann::json jsonObject = nlohmann::json::parse(strBody);
-
-				for (const auto& roomEntryIter : jsonObject["rooms"])
-				{
-					int id = 0;
-					std::string strName;
-					ERoomFlags flags;
-
-
-					roomEntryIter["id"].get_to(id);
-					roomEntryIter["name"].get_to(strName);
-					roomEntryIter["flags"].get_to(flags);
-					NetworkRoom roomEntry(id, strName, flags);
-
-					m_vecRooms.push_back(roomEntry);
-				}
-
-				cb();
-				return;
-			}
-			catch (...)
-			{
-
-			}
-
-			// TODO_NGMP: Error handling
-			cb();
-			return;
-		});
-}
-
-void NGMP_OnlineServices_RoomsInterface::JoinRoom(int roomIndex, std::function<void()> onStartCallback, std::function<void()> onCompleteCallback)
-{
-	// TODO_NGMP: Safety
-
-	// TODO_NGMP: Remove this, its no longer a call really, or make a call
-	onStartCallback();
-	m_CurrentRoomID = roomIndex;
-
-	// TODO_NGMP: What if there are zero rooms? e.g. the service request failed
-	NGMP_OnlineServices_RoomsInterface* pRoomsInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_RoomsInterface>();
-	if (pRoomsInterface != nullptr)
+	if (cb != nullptr)
 	{
-		if (!pRoomsInterface->GetGroupRooms().empty())
-		{
-			// if the room doesnt exist, try the first room
-			if (roomIndex < 0 || roomIndex >= pRoomsInterface->GetGroupRooms().size())
-			{
-				NetworkLog(ELogVerbosity::LOG_RELEASE, "[NGMP] Invalid room index %d, using first room", roomIndex);
-				roomIndex = 0;
-			}
-
-			NetworkRoom targetNetworkRoom = pRoomsInterface->GetGroupRooms().at(roomIndex);
-
-			std::shared_ptr<WebSocket>  pWS = NGMP_OnlineServicesManager::GetWebSocket();;
-			if (pWS != nullptr)
-			{
-				pWS->SendData_JoinNetworkRoom(targetNetworkRoom.GetRoomID());
-			}
-		}
+		cb();
 	}
-
-	onCompleteCallback();
 }
-
 std::unordered_map<uint64_t, NetworkRoomMember>& NGMP_OnlineServices_RoomsInterface::GetMembersListForCurrentRoom()
 {
 	NetworkLog(ELogVerbosity::LOG_RELEASE, "[NGMP] Repopulating network room roster using local data");
@@ -1515,11 +1878,25 @@ std::unordered_map<uint64_t, NetworkRoomMember>& NGMP_OnlineServices_RoomsInterf
 
 void NGMP_OnlineServices_RoomsInterface::SendChatMessageToCurrentRoom(UnicodeString& strChatMsgUnicode, bool bIsAction)
 {
-	std::shared_ptr<WebSocket>  pWS = NGMP_OnlineServicesManager::GetWebSocket();;
-	if (pWS != nullptr)
+	// GeneralsX @refactor Android port 01/01/2027 Both lobby chat boxes come here. In
+	// a lobby the line goes out on that lobby's channel; outside one there is no
+	// channel and no group room to speak into, so the message is dropped with a log
+	// instead of being sent to nobody.
+	std::shared_ptr<WebSocket> pWS = NGMP_OnlineServicesManager::GetWebSocket();
+	if (pWS == nullptr)
 	{
-		pWS->SendData_RoomChatMessage(strChatMsgUnicode, bIsAction);
+		return;
 	}
+
+	NGMP_OnlineServices_LobbyInterface* pLobbyInterface =
+		NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_LobbyInterface>();
+	if (pLobbyInterface == nullptr || !pLobbyInterface->IsInLobby())
+	{
+		NetworkLog(ELogVerbosity::LOG_RELEASE, "[NGMP] Chat dropped: not in a lobby");
+		return;
+	}
+
+	pWS->SendData_LobbyChatMessage(strChatMsgUnicode, bIsAction, false, false);
 }
 
 void NGMP_OnlineServices_RoomsInterface::OnRosterUpdated(std::unordered_map<uint64_t, NetworkRoomMember> mapMembers)

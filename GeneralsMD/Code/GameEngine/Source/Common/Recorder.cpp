@@ -770,16 +770,9 @@ void RecorderClass::stopRecording() {
 		if (m_archiveReplays)
 			archiveReplay(m_fileName);
 
-#if defined(GENERALS_ONLINE)
-		// GeneralsX @feature Android port 02/10/2026 An online match's replay goes to the
-		// service, to the URL the match outcome reply hands out (see S3ScreenshotEntry).
-		if (TheNGMPGame != nullptr && NGMP_OnlineServicesManager::GetInstance() != nullptr)
-		{
-			AsciiString absoluteReplayPath = getReplayDir();
-			absoluteReplayPath.concat(m_fileName);
-			NGMP_OnlineServicesManager::GetInstance()->CommitReplay(absoluteReplayPath);
-		}
-#endif
+		// GeneralsX @refactor Android port 01/01/2027 The online replay upload is gone with the
+		// service it sent to: a finished match is no longer reported anywhere, so the .rep stays
+		// on the device, where the replay list reads it.
 	}
 	m_fileName.clear();
 }

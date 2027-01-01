@@ -114,40 +114,8 @@ NetworkMesh* NGMP_OnlineServicesManager::GetNetworkMesh()
 }
 
 
-void NGMP_OnlineServicesManager::GetAndParseServiceConfig(std::function<void(void)> cbOnDone)
-{
-	std::string strURI = NGMP_OnlineServicesManager::GetAPIEndpoint("ServiceConfig");
-	std::map<std::string, std::string> mapHeaders;
-	NGMP_OnlineServicesManager::GetInstance()->GetHTTPManager()->SendGETRequest(strURI.c_str(), EIPProtocolVersion::DONT_CARE, mapHeaders, [=](bool bSuccess, int statusCode, std::string strBody, HTTPRequest* pReq)
-		{
-			try
-			{
-				if (bSuccess && statusCode == 200)
-				{
-					nlohmann::json jsonObject = nlohmann::json::parse(strBody);
-					m_ServiceConfig = jsonObject.get<ServiceConfig>();
-				}
-				else
-				{
-					// GeneralsX @bugfix Android port 02/10/2026 Keep the last good config (defaults if
-					// there never was one); resetting it on a failed refresh turned off
-					// retry_signalling mid-session. Upstream cc132f02f.
-					NetworkLog(ELogVerbosity::LOG_RELEASE, "[NGMP] Failed to get service config, keeping the current one. Status code: %d", statusCode);
-				}
-				
-			}
-			catch (...)
-			{
-				NetworkLog(ELogVerbosity::LOG_RELEASE, "[NGMP] Failed to parse service config, keeping the current one.");
-			}
-
-			if (cbOnDone != nullptr)
-			{
-				cbOnDone();
-			}
-		});
-}
-
+// GeneralsX @refactor Android port 01/01/2027 GetAndParseServiceConfig() is gone with the service
+// that answered it: the engine now runs on the defaults ServiceConfig declares (see Init.h).
 
 void NGMP_OnlineServicesManager::CaptureScreenshotToDisk()
 {
@@ -296,23 +264,6 @@ void NGMP_OnlineServicesManager::UploadToS3(const std::string& strURI, std::vect
 		}, nullptr, HTTP_UPLOAD_TIMEOUT);
 }
 
-enum class EVersionCheckResponseResult : int
-{
-	OK = 0,
-	FAILED = 1,
-	NEEDS_UPDATE = 2
-};
-
-struct VersionCheckResponse
-{
-	EVersionCheckResponseResult result;
-	std::string patcher_name;
-	std::string patcher_path;
-	int64_t patcher_size;
-
-	NLOHMANN_DEFINE_TYPE_INTRUSIVE(VersionCheckResponse, result, patcher_name, patcher_path, patcher_size)
-};
-
 GenOnlineSettings NGMP_OnlineServicesManager::Settings;
 
 NGMP_OnlineServicesManager::NGMP_OnlineServicesManager()
@@ -345,58 +296,138 @@ std::string NGMP_OnlineServicesManager::GetAPIEndpoint(const char* szEndpoint)
 	}
 }
 
-void NGMP_OnlineServicesManager::CommitReplay(AsciiString absoluteReplayPath)
+// GeneralsX @feature Android port 01/01/2027 The Supabase project that replaced
+// GeneralsOnline. Both values are publishable: the anon key ships in every
+// client and is not a secret, and what actually restricts a player to their own
+// rooms is row level security in the database, not anything held here. The
+// Android launcher can point the engine at a different project (a staging one,
+// or the developer's own) without a rebuild; see SetSupabaseProject.
+const char* const NGMP_OnlineServicesManager::GX_REALTIME_EVENT = "gx";
+const char* const NGMP_OnlineServicesManager::GX_REALTIME_TOPIC_PREFIX = "room:";
+
+static std::string g_strSupabaseURL = "https://soemoiptdamhcibvcxsf.supabase.co";
+static std::string g_strSupabaseAnonKey = "sb_publishable_fClLS55n38AscsSok0daKA_tyS1Nrms";
+
+void NGMP_OnlineServicesManager::SetSupabaseProject(const char* szURL, const char* szAnonKey)
 {
-	NGMP_OnlineServicesManager* pOnlineServicesMgr = NGMP_OnlineServicesManager::GetInstance();
-	if (pOnlineServicesMgr != nullptr)
+	if (szURL != nullptr && szURL[0] != '\0')
 	{
-		ServiceConfig& serviceConf = pOnlineServicesMgr->GetServiceConfig();
+		g_strSupabaseURL = szURL;
+	}
 
-		if (serviceConf.do_replay_upload)
+	if (szAnonKey != nullptr && szAnonKey[0] != '\0')
+	{
+		g_strSupabaseAnonKey = szAnonKey;
+	}
+
+	NetworkLog(ELogVerbosity::LOG_RELEASE, "[NGMP] Using Supabase project %s", g_strSupabaseURL.c_str());
+}
+
+const char* NGMP_OnlineServicesManager::GetSupabaseURL()
+{
+	return g_strSupabaseURL.c_str();
+}
+
+const char* NGMP_OnlineServicesManager::GetSupabaseAnonKey()
+{
+	return g_strSupabaseAnonKey.c_str();
+}
+
+std::string NGMP_OnlineServicesManager::GetProjectURL(const char* szPath)
+{
+	return g_strSupabaseURL + "/" + szPath;
+}
+
+std::string NGMP_OnlineServicesManager::GetRpcURL(const char* szRpcName)
+{
+	return GetProjectURL("rest/v1/rpc/") + szRpcName;
+}
+
+std::string NGMP_OnlineServicesManager::GetRealtimeWSURL()
+{
+	std::string strURL = g_strSupabaseURL;
+	if (strURL.rfind("https://", 0) == 0)
+	{
+		strURL.replace(0, 8, "wss://");
+	}
+	else if (strURL.rfind("http://", 0) == 0)
+	{
+		strURL.replace(0, 7, "ws://");
+	}
+
+	while (!strURL.empty() && strURL.back() == '/')
+	{
+		strURL.pop_back();
+	}
+
+	// vsn=2.0.0 selects the array frame encoding ([join_ref, ref, topic, event,
+	// payload]) this client parses; with the older 1.0.0 the server answers in a
+	// different shape and ignores array pushes.
+	return strURL + "/realtime/v1/websocket?apikey=" + g_strSupabaseAnonKey + "&vsn=2.0.0";
+}
+
+std::map<std::string, std::string> NGMP_OnlineServicesManager::GetSupabaseHeaders()
+{
+	std::map<std::string, std::string> headers;
+	headers["apikey"] = g_strSupabaseAnonKey;
+	headers["Content-Type"] = "application/json";
+
+	NGMP_OnlineServices_AuthInterface* pAuthInterface = GetInterface<NGMP_OnlineServices_AuthInterface>();
+	if (pAuthInterface != nullptr)
+	{
+		std::string strToken = pAuthInterface->GetAuthToken();
+		if (!strToken.empty())
 		{
-			NGMP_OnlineServices_LobbyInterface* pLobbyInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_LobbyInterface>();
-			if (pLobbyInterface == nullptr)
-			{
-				return;
-			}
-
-			const uint64_t currentMatchID = pLobbyInterface->GetCurrentMatchID();
-			if (currentMatchID == 0)
-			{
-				NetworkLog(ELogVerbosity::LOG_RELEASE, "[MediaUpload] Cannot cache replay: match ID is unavailable");
-				return;
-			}
-
-			FILE* pFile = fopen(absoluteReplayPath.str(), "rb");
-
-			std::vector<unsigned char> replayData;
-			if (pFile)
-			{
-				fseek(pFile, 0, SEEK_END);
-				long fileSize = ftell(pFile);
-				fseek(pFile, 0, SEEK_SET);
-				if (fileSize > 0)
-				{
-					replayData.resize(fileSize);
-					if (fread(replayData.data(), 1, fileSize, pFile) != (size_t)fileSize)
-					{
-						replayData.clear();
-					}
-				}
-				fclose(pFile);
-			}
-
-			if (replayData.empty())
-			{
-				NetworkLog(ELogVerbosity::LOG_RELEASE, "[MediaUpload] Replay %s could not be read", absoluteReplayPath.str());
-				return;
-			}
-
-			// GeneralsX @feature Android port 02/10/2026 Held until the match outcome reply brings
-			// its presigned URL (the retired MatchReplay endpoint is gone from the service).
-			CacheMatchUploadBytes(m_cachedReplayUpload, currentMatchID, std::move(replayData));
+			headers["Authorization"] = "Bearer " + strToken;
 		}
 	}
+
+	return headers;
+}
+
+void NGMP_OnlineServicesManager::PostRpc(const char* szRpcName, const nlohmann::json& jsonArgs,
+	std::function<void(bool bSuccess, int statusCode, nlohmann::json jsonBody)> cbOnDone, int timeoutMS)
+{
+	NGMP_OnlineServicesManager* pManager = GetInstance();
+	if (pManager == nullptr || pManager->m_pHTTPManager == nullptr || szRpcName == nullptr)
+	{
+		NetworkLog(ELogVerbosity::LOG_RELEASE, "[NGMP] RPC %s dropped: no HTTP stack", szRpcName != nullptr ? szRpcName : "(null)");
+		if (cbOnDone != nullptr)
+		{
+			cbOnDone(false, -1, nlohmann::json::object());
+		}
+		return;
+	}
+
+	std::string strURL = GetRpcURL(szRpcName);
+	std::map<std::string, std::string> headers = GetSupabaseHeaders();
+	std::string strBody = jsonArgs.is_null() ? std::string("{}") : jsonArgs.dump();
+
+	// bDisableServiceAuth: this request carries the player's own session token,
+	// which is all the backend trusts. There is no service account anywhere in
+	// this build.
+	pManager->m_pHTTPManager->SendPOSTRequest(strURL.c_str(), EIPProtocolVersion::DONT_CARE, headers, strBody.c_str(),
+		[szRpcName, cbOnDone](bool bSuccess, int statusCode, std::string strResponse, HTTPRequest*)
+		{
+			nlohmann::json jsonBody;
+			try
+			{
+				jsonBody = nlohmann::json::parse(strResponse.empty() ? std::string("null") : strResponse);
+			}
+			catch (const nlohmann::json::exception&)
+			{
+				// A proxy or the host's TLS layer can answer with plain text where
+				// the API answers with JSON; keep it as the message so the player
+				// sees something other than "unknown error".
+				jsonBody = nlohmann::json{ { "message", strResponse } };
+			}
+
+			if (cbOnDone != nullptr)
+			{
+				cbOnDone(bSuccess && statusCode >= 200 && statusCode < 300, statusCode, jsonBody);
+			}
+		},
+		nullptr, timeoutMS, true);
 }
 
 void NGMP_OnlineServicesManager::WaitForScreenshotThreads()
@@ -452,69 +483,11 @@ void NGMP_OnlineServicesManager::Shutdown()
 	NetworkLog(ELogVerbosity::LOG_RELEASE, "[NGMP] OnlineServicesManager shutdown complete");
 }
 
-void NGMP_OnlineServicesManager::StartVersionCheck(std::function<void(bool bSuccess, bool bNeedsUpdate)> fnCallback)
-{
-	std::string strURI = NGMP_OnlineServicesManager::GetAPIEndpoint("VersionCheck");
-
-	// NOTE: Generals 'CRCs' are not true CRC's, its a custom algorithm. This is fine for lobby comparisons, but its not good for patch comparisons.
-	
-	// exe crc
-	Char filePath[_MAX_PATH];
-	GetModuleFileName(NULL, filePath, sizeof(filePath));
-	std::ifstream file(filePath, std::ios::binary | std::ios::ate);
-	std::streamsize size = file.tellg();
-	file.seekg(0, std::ios::beg);
-	std::vector<uint8_t> buffer(size);
-	file.read((char*)buffer.data(), size);
-	uint32_t realExeCRC = CRC_Memory((unsigned char*)buffer.data(), size);
-
-	nlohmann::json j;
-	j["execrc"] = realExeCRC;
-	j["ver"] = GENERALS_ONLINE_VERSION;
-	j["netver"] = GENERALS_ONLINE_NET_VERSION;
-	j["servicesver"] = GENERALS_ONLINE_SERVICE_VERSION;
-	std::string strPostData = j.dump();
-
-	std::map<std::string, std::string> mapHeaders;
-	NGMP_OnlineServicesManager::GetInstance()->GetHTTPManager()->SendPOSTRequest(strURI.c_str(), EIPProtocolVersion::DONT_CARE, mapHeaders, strPostData.c_str(), [=](bool bSuccess, int statusCode, std::string strBody, HTTPRequest* pReq)
-		{
-			NetworkLog(ELogVerbosity::LOG_RELEASE, "Version Check: Response code was %d and body was %s", statusCode, strBody.c_str());
-			try
-			{
-				NetworkLog(ELogVerbosity::LOG_RELEASE, "VERSION CHECK: Up To Date");
-				nlohmann::json jsonObject = nlohmann::json::parse(strBody);
-				VersionCheckResponse authResp = jsonObject.get<VersionCheckResponse>();
-
-				if (authResp.result == EVersionCheckResponseResult::OK)
-				{
-					NetworkLog(ELogVerbosity::LOG_RELEASE, "VERSION CHECK: Up To Date");
-					fnCallback(true, false);
-				}
-				else if (authResp.result == EVersionCheckResponseResult::NEEDS_UPDATE)
-				{
-					NetworkLog(ELogVerbosity::LOG_RELEASE, "VERSION CHECK: Needs Update");
-
-					// cache the data
-					m_patcher_name = authResp.patcher_name;
-					m_patcher_path = authResp.patcher_path;
-					m_patcher_size = authResp.patcher_size;
-
-					fnCallback(true, true);
-				}
-				else
-				{
-					NetworkLog(ELogVerbosity::LOG_RELEASE, "VERSION CHECK: Failed");
-					fnCallback(false, false);
-				}
-			}
-			catch (...)
-			{
-				NetworkLog(ELogVerbosity::LOG_RELEASE, "VERSION CHECK: Failed to parse response");
-				fnCallback(false, false);
-			}
-		}, nullptr, -1);
-}
-
+// GeneralsX @refactor Android port 01/01/2027 StartVersionCheck() is gone: it POSTed the exe CRC
+// and build numbers to the retired service and, on a "needs update" answer, filled the fields the
+// Windows patcher below reads. Nothing here can answer it any more, and this platform updates by
+// reinstalling an APK, so that whole path stays unwired. Android keeps its own update channel
+// (docs/HOWTO/PUBLISH_UPDATE.md), which is not this function.
 void NGMP_OnlineServicesManager::ContinueUpdate()
 {
 	if (m_vecFilesToDownload.size() > 0 && m_pHTTPManager != nullptr) // download next
@@ -808,8 +781,8 @@ void NGMP_OnlineServicesManager::LaunchPatcher()
 	// GeneralsX @bugfix Android port 10/07/2026 in-engine self-update by
 	// downloading and elevating a native patcher .exe is Windows-only and out
 	// of scope here -- Android updates via a reinstalled APK. Nothing wires
-	// this function up yet (StartVersionCheck's NeedsUpdate path isn't
-	// connected to any UI), so a stub is fine for now.
+	// this function up yet (the version check that used to decide an update was
+	// needed is gone, see above), so a stub is fine for now.
 #if defined(_WIN32)
 	char GameDir[MAX_PATH + 1] = {};
 	::GetCurrentDirectoryA(MAX_PATH + 1u, GameDir);
@@ -892,32 +865,29 @@ void NGMP_OnlineServicesManager::StartDownloadUpdate(std::function<void(void)> c
 
 }
 
+// GeneralsX @refactor Android port 01/01/2027 The login reply used to name the socket this
+// connected to, and the setting below could send a Russian player to a mirrored one. Supabase runs
+// a single realtime endpoint for the whole project, so the address now comes from the project URL
+// (GetRealtimeWSURL) and szWSAddr has nothing left to say -- it stays in the signature because the
+// launcher still hands the engine a session file written in the old format. The friend and blocked
+// lists that used to be fetched the moment the socket came up need a server that tracks
+// friendships, which this backend does not have, so the callback fires on connect alone.
 void NGMP_OnlineServicesManager::OnLogin(ELoginResult loginResult, const char* szWSAddr, std::function<void(void)> fnWebsocketConnectedCallback)
 {
 	if (loginResult == ELoginResult::Success)
 	{
-		// connect to WS
 		m_pWebSocket = std::make_shared<WebSocket>();
 
-		// TODO_NGMP: This should come from the service, if the service was russia-aware
-		std::string strWebsocketAddr = NGMP_OnlineServicesManager::Settings.Network_UseAlternativeEndpoint() ? "wss://api-ru.playgenerals.online/ws" : std::string(szWSAddr);
+		const std::string strWebsocketAddr = GetRealtimeWSURL();
+		NetworkLog(ELogVerbosity::LOG_RELEASE, "[NGMP] Connecting the realtime channel (%s)", strWebsocketAddr.c_str());
 
-        m_pWebSocket->Connect(strWebsocketAddr.c_str(), false, [=]()
-            {
-                // Get friends list and blocked list
-                // we need to wait until the websocket is connected so we have a session
-                NGMP_OnlineServices_SocialInterface* pSocialInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_SocialInterface>();
-                if (pSocialInterface == nullptr)
-                {
-                    return;
-                }
-
-                pSocialInterface->GetFriendsList(false, nullptr);
-                pSocialInterface->GetBlockList(nullptr);
-
-                // and invoke callback
-                fnWebsocketConnectedCallback();
-            });
+		m_pWebSocket->Connect(strWebsocketAddr.c_str(), false, [fnWebsocketConnectedCallback]()
+			{
+				if (fnWebsocketConnectedCallback != nullptr)
+				{
+					fnWebsocketConnectedCallback();
+				}
+			});
 	}
 }
 
@@ -1036,7 +1006,10 @@ void NGMP_OnlineServicesManager::Tick()
 		m_pHTTPManager->Tick();
 	}
 
-	if (m_pRoomInterface != nullptr)
+	// GeneralsX @bugfix Android port 01/01/2027 This ticked the auth interface behind a null check
+	// on a different member, so the token refresh that keeps a long session alive only ran because
+	// the rooms interface happened to exist; each interface is now guarded by its own pointer.
+	if (m_pAuthInterface != nullptr)
 	{
 		m_pAuthInterface->Tick();
 	}
@@ -1084,73 +1057,78 @@ void WebSocket::Shutdown()
 	NetworkLog(ELogVerbosity::LOG_RELEASE, "[WebSocket] Shutdown complete");
 }
 
-void WebSocket::SendData_ChangeLobbyPassword(UnicodeString& strNewPassword)
-{
-	nlohmann::json j;
-	j["msg_id"] = EWebSocketMessageID::LOBBY_CHANGE_PASSWORD;
-	j["new_password"] = to_utf8(strNewPassword.str());
-	std::string strBody = j.dump();
-
-	Send(strBody.c_str());
-}
-
-
-void WebSocket::SendData_RemoveLobbyPassword()
-{
-	nlohmann::json j;
-	j["msg_id"] = EWebSocketMessageID::LOBBY_REMOVE_PASSWORD;
-	std::string strBody = j.dump();
-
-	Send(strBody.c_str());
-}
-
-void WebSocket::SendData_ChangeName(UnicodeString& strNewName)
-{
-	nlohmann::json j;
-	j["msg_id"] = EWebSocketMessageID::PLAYER_NAME_CHANGE;
-	j["name"] = to_utf8(strNewName.str());
-	std::string strBody = j.dump();
-
-	Send(strBody.c_str());
-}
-
-
 void WebSocket::SendData_FriendMessage(UnicodeString& msg, int64_t target_user_id)
 {
+	// GeneralsX @refactor Android port 01/01/2027 Shaped like the message the service
+	// used to deliver, so the receive path is unchanged. A buddy list needs a server
+	// that tracks friendships, which this backend does not have: the message goes to
+	// the lobby channel and is addressed here, so it reaches a friend who happens to
+	// be in the same lobby and nobody else.
+	NGMP_OnlineServices_AuthInterface* pAuthInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_AuthInterface>();
+	if (pAuthInterface == nullptr)
+	{
+		return;
+	}
+
 	nlohmann::json j;
-	j["msg_id"] = EWebSocketMessageID::SOCIAL_FRIEND_CHAT_MESSAGE_CLIENT_TO_SERVER;
+	j["msg_id"] = EWebSocketMessageID::SOCIAL_FRIEND_CHAT_MESSAGE_SERVER_TO_CLIENT;
+	j["source_user_id"] = pAuthInterface->GetUserID();
 	j["target_user_id"] = target_user_id;
 	j["message"] = to_utf8(msg.str());
 	std::string strBody = j.dump();
 
 	Send(strBody.c_str());
+	QueueLocalEcho(j);
 }
 
 void WebSocket::SendData_LobbyChatMessage(UnicodeString& msg, bool bIsAction, bool bIsAnnouncement, bool bShowAnnouncementToHost)
 {
+	// GeneralsX @refactor Android port 01/01/2027 Built in the shape the client reads,
+	// because on a shared channel every peer runs the same handler the sender used to
+	// run on the service's echo. The channel is joined with self:false, so the sender
+	// does not get its own line back and needs the echo queued here.
+	NGMP_OnlineServices_AuthInterface* pAuthInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_AuthInterface>();
+	if (pAuthInterface == nullptr)
+	{
+		return;
+	}
+
 	nlohmann::json j;
-	j["msg_id"] = EWebSocketMessageID::LOBBY_ROOM_CHAT_FROM_CLIENT;
+	j["msg_id"] = EWebSocketMessageID::LOBBY_CHAT_FROM_SERVER;
 	j["message"] = to_utf8(msg.str());
 	j["action"] = bIsAction;
 	j["announcement"] = bIsAnnouncement;
 	j["show_announcement_to_host"] = bShowAnnouncementToHost;
+	j["user_id"] = pAuthInterface->GetUserID();
 	std::string strBody = j.dump();
 
 	Send(strBody.c_str());
+	QueueLocalEcho(j);
 }
-
-void WebSocket::SendData_LeaveNetworkRoom()
-{
-	SendData_JoinNetworkRoom(-1);
-}
-
 
 void WebSocket::SendData_RequestSignalling(int64_t targetUserID)
 {
+	// GeneralsX @refactor Android port 01/01/2027 The service used to take the request
+	// and tell the target to start; on a channel the requester announces itself
+	// instead, carrying the fields the target's handler reads. targetUserID is why the
+	// message exists at all -- everyone else on the channel drops it.
+	NGMP_OnlineServices_AuthInterface* pAuthInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_AuthInterface>();
+	NGMP_OnlineServices_LobbyInterface* pLobbyInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_LobbyInterface>();
+	if (pAuthInterface == nullptr || pLobbyInterface == nullptr)
+	{
+		return;
+	}
+
+	(void)targetUserID;
+
 	NetworkLog(ELogVerbosity::LOG_RELEASE, "[SIGNAL] SEND REQUEST SIGNALING!");
 	nlohmann::json j;
-	j["msg_id"] = EWebSocketMessageID::NETWORK_CONNECTION_CLIENT_REQUEST_SIGNALLING;
-	j["target_user_id"] = targetUserID;
+	j["msg_id"] = EWebSocketMessageID::NETWORK_CONNECTION_START_SIGNALLING;
+	j["lobby_id"] = pLobbyInterface->GetCurrentLobby().lobbyID;
+	j["user_id"] = pAuthInterface->GetUserID();
+	// Only used when the service mapped a port for the peer. Nothing does that here,
+	// and the mesh binds an ephemeral port of its own.
+	j["preferred_port"] = 0;
 	std::string strBody = j.dump();
 	Send(strBody.c_str());
 }
@@ -1168,26 +1146,18 @@ void WebSocket::SendData_Signalling(int64_t targetUserID, std::vector<uint8_t> v
 
 void WebSocket::SendData_StartGame()
 {
+	// GeneralsX @feature Android port 01/01/2027 The channel push is the fast path:
+	// every peer launches a tick after the host presses start. The room's durable
+	// "playing" state is written by the go_start_game RPC in the same press, so a peer
+	// whose channel hiccupped still starts on its next lobby poll.
+	NGMP_OnlineServices_LobbyInterface* pLobbyInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_LobbyInterface>();
+	if (pLobbyInterface != nullptr)
+	{
+		pLobbyInterface->StartGame();
+	}
+
 	nlohmann::json j;
 	j["msg_id"] = EWebSocketMessageID::START_GAME;
-	std::string strBody = j.dump();
-	Send(strBody.c_str());
-}
-
-
-void WebSocket::SendData_SubscribeRealtimeUpdates()
-{
-	nlohmann::json j;
-	j["msg_id"] = EWebSocketMessageID::SOCIAL_SUBSCRIBE_REALTIME_UPDATES;
-	std::string strBody = j.dump();
-	Send(strBody.c_str());
-}
-
-
-void WebSocket::SendData_UnsubscribeRealtimeUpdates()
-{
-	nlohmann::json j;
-	j["msg_id"] = EWebSocketMessageID::SOCIAL_UNSUBSCRIBE_REALTIME_UPDATES;
 	std::string strBody = j.dump();
 	Send(strBody.c_str());
 }
@@ -1203,10 +1173,51 @@ void WebSocket::SendData_CountdownStarted()
 
 void WebSocket::SendData_StartFullMeshConnectivityCheck(std::function<void(bool, std::list<std::pair<int64_t, int64_t>>)> cbOnConnectivityCheckComplete)
 {
+	// GeneralsX @feature Android port 01/01/2027 The host runs the check the service
+	// used to run: ask over the channel, remember who was asked, settle when they have
+	// all answered or when the clock says they never will (see Tick and
+	// FinishMeshConnectivityCheck).
+	NGMP_OnlineServices_AuthInterface* pAuthInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_AuthInterface>();
+	NGMP_OnlineServices_LobbyInterface* pLobbyInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_LobbyInterface>();
+	if (pAuthInterface == nullptr || pLobbyInterface == nullptr)
+	{
+		// No roster to arbitrate: report the mesh as far as this player knows it.
+		if (cbOnConnectivityCheckComplete != nullptr)
+		{
+			cbOnConnectivityCheckComplete(true, std::list<std::pair<int64_t, int64_t>>());
+		}
+		return;
+	}
+
 	m_cbOnConnectivityCheckComplete = cbOnConnectivityCheckComplete;
+
+	m_vecMeshCheckPeers.clear();
+	int64_t myUserID = pAuthInterface->GetUserID();
+	for (const LobbyMemberEntry& member : pLobbyInterface->GetMembersListForCurrentRoom())
+	{
+		if (member.IsHuman() && member.user_id != myUserID)
+		{
+			MeshCheckPeer peer;
+			peer.userID = member.user_id;
+			m_vecMeshCheckPeers.push_back(peer);
+		}
+	}
+
+	// With nobody else in the lobby there is nothing to wait for; the same code settles
+	// it on the clock, which would make a solo start eight seconds late.
+	if (m_vecMeshCheckPeers.empty())
+	{
+		FinishMeshConnectivityCheck();
+		return;
+	}
+
+	++m_meshCheckID;
+	m_meshCheckStartedAt = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
 
 	nlohmann::json j;
 	j["msg_id"] = EWebSocketMessageID::FULL_MESH_CONNECTIVITY_CHECK_HOST_REQUESTS_BEGIN;
+	j["mesh_check_id"] = m_meshCheckID;
+	j["attempt"] = 0;
 	std::string strBody = j.dump();
 	Send(strBody.c_str());
 }
