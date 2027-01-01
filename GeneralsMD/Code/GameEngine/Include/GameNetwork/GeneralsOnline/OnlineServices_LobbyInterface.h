@@ -461,8 +461,8 @@ public:
 	NetworkMesh* GetNetworkMeshForLobby() { return m_pLobbyMesh; }
 
 	// GeneralsX @feature Android port 01/01/2027 Opens a P2P connection from this side to every
-	// lobby member the mesh has none for. Called from Tick. See the definition for why both
-	// sides of a pair have to be the one initiating.
+	// lobby member the mesh has none for. Called from Tick. See the definition for why only the
+	// lower user id of a pair dials and the other one waits to be asked.
 	void KickMeshSignallingForMissingPeers();
 	int64_t m_timeNextMeshKickMS = 0;
 

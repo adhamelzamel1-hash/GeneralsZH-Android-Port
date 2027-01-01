@@ -17,6 +17,7 @@
 #include <steam/isteamnetworkingutils.h>
 #include <steam/steamnetworkingcustomsignaling.h>
 #include <cmath>
+#include <cstdlib>
 #include <algorithm>
 
 // GeneralsX @bugfix Android port 12/07/2026 - g_bForceRelay/m_exeCRCOriginal
@@ -30,6 +31,28 @@ extern bool g_bForceRelay;
 
 // Static flag to track if NetworkMesh is being destroyed to prevent callback re-entry
 static std::atomic<bool> g_bNetworkMeshDestroying = false;
+
+// GeneralsX @bugfix Android port 02/01/2027 A peer tells us who it is in the identity it connects
+// with: ConnectToSingleUser builds that identity out of the decimal user id, which is also this
+// mesh's map key. Returning -1 means the identity held something else, so a caller that needs a
+// user id from a handle it does not recognise can say so instead of inventing one.
+static int64_t UserIDFromRemoteIdentity(const SteamNetworkingIdentity &identityRemote)
+{
+	const char *pszID = identityRemote.GetGenericString();
+	if (pszID == nullptr || pszID[0] == '\0')
+	{
+		return -1;
+	}
+
+	char *pszEnd = nullptr;
+	const long long nID = std::strtoll(pszID, &pszEnd, 10);
+	if (pszEnd == pszID || *pszEnd != '\0' || nID <= 0)
+	{
+		return -1;
+	}
+
+	return (int64_t)nID;
+}
 
 // Called when a connection undergoes a state transition
 void OnSteamNetConnectionStatusChanged(SteamNetConnectionStatusChangedCallback_t* pInfo)
@@ -56,6 +79,22 @@ void OnSteamNetConnectionStatusChanged(SteamNetConnectionStatusChangedCallback_t
 		{
 			connectionID = kvPair.first;
 			break;
+		}
+	}
+
+	// GeneralsX @bugfix Android port 02/01/2027 That scan can only find a connection this process
+	// opened, because the handle it matches is one this process handed out. A connection the peer
+	// opened carries a handle we have never seen, so connectionID stayed -1 for it and every branch
+	// below -- including the one that accepts a knock from a lobby member -- was unreachable. The
+	// peer's connect attempt then sat unanswered until GameNetworkingSockets gave up on it
+	// ("problem detected locally (5003)"), which is what ended a two-device match before it began.
+	// The identity says who called, so use it when the handle says nothing.
+	if (connectionID == -1)
+	{
+		const int64_t nRemoteUserID = UserIDFromRemoteIdentity(pInfo->m_info.m_identityRemote);
+		if (nRemoteUserID != -1 && connections.find(nRemoteUserID) != connections.end())
+		{
+			connectionID = nRemoteUserID;
 		}
 	}
 
@@ -216,6 +255,31 @@ void OnSteamNetConnectionStatusChanged(SteamNetConnectionStatusChangedCallback_t
 			// Note that we assume we will only ever receive a single connection
 
 			NetworkLog(ELogVerbosity::LOG_RELEASE, "[STEAM NETWORKING][%s] Considering Accepting\n", pInfo->m_info.m_szConnectionDescription);
+
+			// GeneralsX @bugfix Android port 02/01/2027 Even with the identity above, a knock from a peer
+			// this side never dialed has no entry to find, because an entry is only made when we connect
+			// to someone. This is the other half of that: the mesh map has to learn about the caller
+			// before anything below can name it, and the peer is waiting on this branch either way. The
+			// lobby decides who is allowed in, so a knock from outside the room is refused out loud
+			// instead of being left to time out, which is what a peer reads as a broken host.
+			if (connectionID == -1)
+			{
+				const int64_t nKnockUserID = UserIDFromRemoteIdentity(pInfo->m_info.m_identityRemote);
+				NGMP_OnlineServices_LobbyInterface* pKnockLobby = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_LobbyInterface>();
+
+				if (nKnockUserID == -1 || pKnockLobby == nullptr || !pKnockLobby->IsLobbyMember(nKnockUserID))
+				{
+					NetworkLog(ELogVerbosity::LOG_RELEASE, "[STEAM NETWORKING][%s] Rejecting inbound knock from '%s' - not a member of this lobby\n",
+						pInfo->m_info.m_szConnectionDescription, pInfo->m_info.m_identityRemote.GetGenericString());
+					SteamNetworkingSockets()->CloseConnection(pInfo->m_hConn, 1000, "Player is not in lobby (Inbound)", false);
+					return;
+				}
+
+				NetworkLog(ELogVerbosity::LOG_RELEASE, "[STEAM NETWORKING][%s] Lobby member %lld dialed us; adding them to the mesh so their knock can be answered\n",
+					pInfo->m_info.m_szConnectionDescription, nKnockUserID);
+				connections[nKnockUserID] = PlayerConnection(nKnockUserID, pInfo->m_hConn);
+				connectionID = nKnockUserID;
+			}
 
 			if (connectionID != -1)
 			{

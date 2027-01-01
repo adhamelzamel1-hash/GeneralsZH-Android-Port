@@ -1067,11 +1067,16 @@ bool NGMP_OnlineServices_LobbyInterface::IsHost()
 // code never adds an entry except in StartConnectionSignalling (NetworkMesh.cpp line 1093). A
 // purely inbound connection therefore has no entry, the lookup answers -1, every guard in the
 // Connecting branch is skipped, AcceptConnection is never called, and the request times out.
-// So a peer has to be the initiator of its own attempt too. Both sides calling
-// StartConnectionSignalling for each other is what k_ESteamNetworkingConfig_SymmetricConnect
-// exists for: GameNetworkingSockets merges the two attempts into one connection, and by then
-// each side has an entry for the handle it is being asked about. Opening one here also records
-// the peer, so the missing-connection test above goes false and the nudge stops on its own.
+// GeneralsX @bugfix Android port 02/01/2027 Making both sides dial was the wrong answer to that, and
+// two devices showed why. When two connect attempts between the same pair meet, GameNetworkingSockets
+// merges them by letting the side that was already connecting accept the incoming one -- and that
+// shortcut calls AcceptConnection instead of the path that finishes the crypto handshake first. Its
+// ConnectOK therefore carries no certificate and no session key (the tablet asserted
+// "connections.cpp(2622) m_bCryptKeysValid" and "p2p.cpp(1611) BCryptKeysValid()" at the moment it
+// built one), and the peer refuses it with problem 4002 "Crypto handshake missing cert or session
+// data". So one side dials and the other answers the knock, which is what the mesh now does by naming
+// a caller from its identity rather than only from its handle. The dialer is the lower user id, the
+// same rule the mesh's reconnect path uses, so the two never disagree about who speaks.
 void NGMP_OnlineServices_LobbyInterface::KickMeshSignallingForMissingPeers()
 {
 	if (m_pLobbyMesh == nullptr || !IsInLobby())
@@ -1103,6 +1108,14 @@ void NGMP_OnlineServices_LobbyInterface::KickMeshSignallingForMissingPeers()
 
 		// A connection that exists, even one still negotiating, is one already asked about.
 		if (m_pLobbyMesh->GetConnectionForUser(member.user_id) != nullptr)
+		{
+			continue;
+		}
+
+		// GeneralsX @bugfix Android port 02/01/2027 Of a pair, the lower user id is the one that dials;
+		// the other side's job is to answer, which the mesh now knows how to do. See above for what
+		// happens when both dial.
+		if (myUserID > member.user_id)
 		{
 			continue;
 		}
