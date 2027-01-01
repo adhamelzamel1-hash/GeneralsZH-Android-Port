@@ -126,17 +126,15 @@ void WebSocket::Connect(const char* url, bool bIsReconnect, std::function<void(v
 #endif
 
 
-		// ws needs auth
-		NGMP_OnlineServices_AuthInterface* pAuthInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_AuthInterface>();
-		if (pAuthInterface == nullptr)
-		{
-			return;
-		}
-
+		// GeneralsX @bugfix Android port 01/01/2027 No session token on the handshake. The old
+		// service authenticated the socket here, and Supabase's realtime does not: a bearer token
+		// on the upgrade request makes it answer 401 "The token provided is not a valid JWT",
+		// because its connection check only understands the older signing algorithm this project's
+		// tokens are not using. The publishable key in the URL is what opens the socket, and the
+		// player's token travels in each channel's phx_join payload instead (see JoinRoomChannel),
+		// which is where private topics get their permissions from -- the same order the web client
+		// uses, and measured working against this project.
 		char szHeaderBuffer[8192] = { 0 };
-		snprintf(szHeaderBuffer, sizeof(szHeaderBuffer), "Authorization: Bearer %s", pAuthInterface->GetAuthToken().c_str());
-		m_pHeaders = curl_slist_append(m_pHeaders, szHeaderBuffer);
-
         snprintf(szHeaderBuffer, sizeof(szHeaderBuffer), "is-reconnect: %s", bIsReconnect ? "true": "false");
 		m_pHeaders = curl_slist_append(m_pHeaders, szHeaderBuffer);
 

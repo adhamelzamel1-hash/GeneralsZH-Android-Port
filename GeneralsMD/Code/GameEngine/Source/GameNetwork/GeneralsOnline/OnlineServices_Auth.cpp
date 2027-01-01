@@ -229,6 +229,21 @@ void NGMP_OnlineServices_AuthInterface::FetchOwnProfile(std::function<void(bool 
 
 			NetworkLog(ELogVerbosity::LOG_RELEASE, "[AUTH] Playing as '%s' (id %lld)", m_strDisplayName.c_str(), (long long)m_userID);
 
+			// GeneralsX @feature Android port 01/01/2027 An anonymous account starts with no name:
+			// the profile row is provisioned empty because there is no email or persona to take one
+			// from. A blank cell in the roster is unreadable for everyone else -- they see the stored
+			// column, not this client's copy -- so a nameless player claims one built from the same
+			// id the room is keyed by, once. Nothing waits for it: it is a write to the player's own
+			// row, and the rename RPC keeps the local copy current when it lands.
+			if (m_strDisplayName.find_first_not_of(" \t\r\n") == std::string::npos)
+			{
+				char szGeneratedName[32];
+				snprintf(szGeneratedName, sizeof(szGeneratedName), "Player%04lld",
+					(long long)(m_userID % 10000));
+				UnicodeString strGeneratedName = UnicodeString(from_utf8(szGeneratedName).c_str());
+				SetDisplayName(strGeneratedName, nullptr);
+			}
+
 			if (cbOnDone != nullptr)
 			{
 				cbOnDone(true);
