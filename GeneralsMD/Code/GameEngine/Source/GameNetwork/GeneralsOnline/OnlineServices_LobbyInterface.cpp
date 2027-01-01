@@ -76,6 +76,55 @@ static std::string gxResolveCustomMapPath(const std::string& receivedMapPath)
 	return std::format("{}{}{}{}{}", userMapDir.str(), sep, stem.str(), sep, leaf.str());
 }
 
+// GeneralsX @bugfix Android port 01/01/2027 The other half of the same round trip, and on this
+// port its guess has never once been right. A lobby carries only the map file's leaf
+// ("killing fields.map"); both readers rebuilt an official path as "maps\killing fields.map".
+// This port's cache keys that map "maps/killing fields/killing fields.map" -- one directory
+// deeper, forward slashes, because that is how the archive listing spells it here. So every
+// official map named by a lobby missed the cache: the seat row said has_map false for the host
+// standing on the map it had just chosen, and pressing start answered "this map only supports up
+// to 0 players" -- NGMPGame::SyncWithLobby writes the unresolvable string into the game's map
+// name when it finds nothing, and WOLGameSetupMenu prints 0 for a map that is not in the cache.
+// Match the leaf against the official maps this client has, which is what the custom branch
+// already does; the folder name is not carried in the lobby, and the leaf is enough because the
+// game requires the map's folder and file to share a name.
+static std::string gxResolveOfficialMapPath(const std::string& receivedMapPath)
+{
+	AsciiString leaf = gxMapFileLeaf(AsciiString(receivedMapPath.c_str()));
+	leaf.toLower();
+
+	if (TheMapCache != nullptr)
+	{
+		// A sender that already knew this port's layout wins outright.
+		AsciiString received(receivedMapPath.c_str());
+		received.toLower();
+		if (TheMapCache->find(received) != TheMapCache->end())
+			return std::string(received.str());
+
+		for (MapCache::iterator it = TheMapCache->begin(); it != TheMapCache->end(); ++it)
+		{
+			if (!it->second.m_isOfficial)
+				continue;
+			if (gxMapFileLeaf(it->first).compareNoCase(leaf) == 0)
+				return std::string(it->first.str());
+		}
+	}
+
+	// Not in this client's cache. Name the path where this port keeps such a map, so the
+	// transfer path has somewhere to put it rather than a string nothing can ever find.
+	AsciiString mapDir = TheMapCache ? TheMapCache->getMapDir() : AsciiString::TheEmptyString;
+	mapDir.toLower();
+	AsciiString stem = leaf;
+	if (stem.endsWithNoCase(".map"))
+		stem.truncateBy(4);
+#if defined(_WIN32)
+	const char sep = '\\';
+#else
+	const char sep = '/';
+#endif
+	return std::format("{}{}{}{}{}", mapDir.str(), sep, stem.str(), sep, leaf.str());
+}
+
 // GeneralsX @refactor Android port 01/01/2027 GeneralsOnline answered a lobby read with a
 // documented object, so the fields were declared next to a deserializer. The backend answers
 // with a settings document this client writes for itself plus one row per seat, so the reads are
@@ -929,10 +978,10 @@ void NGMP_OnlineServices_LobbyInterface::SearchForLobbies(std::function<void()> 
 
 					BuildDenseMembers(lobbyEntry);
 
-					// correct map path
+					// correct map path: a lobby carries the map file's leaf, not a path this client can use
 					if (lobbyEntry.map_official)
 					{
-						lobbyEntry.map_path = std::format("maps\\{}", lobbyEntry.map_path.c_str());
+						lobbyEntry.map_path = gxResolveOfficialMapPath(lobbyEntry.map_path);
 					}
 					else
 					{
@@ -1310,10 +1359,10 @@ bool NGMP_OnlineServices_LobbyInterface::ApplyRoomState(const nlohmann::json& js
 
 	BuildDenseMembers(lobbyEntry);
 
-	// correct map path
+	// correct map path: a lobby carries the map file's leaf, not a path this client can use
 	if (lobbyEntry.map_official)
 	{
-		lobbyEntry.map_path = std::format("maps\\{}", lobbyEntry.map_path.c_str());
+		lobbyEntry.map_path = gxResolveOfficialMapPath(lobbyEntry.map_path);
 	}
 	else
 	{
