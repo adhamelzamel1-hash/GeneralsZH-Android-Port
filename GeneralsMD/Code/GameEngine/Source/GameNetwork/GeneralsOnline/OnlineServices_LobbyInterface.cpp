@@ -1504,6 +1504,22 @@ bool NGMP_OnlineServices_LobbyInterface::ApplyRoomState(const nlohmann::json& js
 	m_CurrentLobby = lobbyEntry;
 	RecordJoinOrder(lobbyEntry.members);
 
+	// GeneralsX @bugfix Android port 02/01/2027 Ready is a database column, and the host clears it
+	// when the lobby changes (map or settings, a slot edit, a kick, a join or a leave), the way
+	// retail clears every guest's accept and pushes the roster. m_nReadySent caches what this
+	// client last wrote; without reading the room's own row back into it, a guest whose ready was
+	// cleared would press ACCEPT and SetReady would return early, still believing it had sent the
+	// value the host just reset. Keeping the cache equal to the room's row makes the next accept
+	// send go_set_ready again.
+	for (const LobbyMemberEntry& memberEntry : m_CurrentLobby.members)
+	{
+		if (memberEntry.IsHuman() && memberEntry.user_id == myUserID)
+		{
+			m_nReadySent = memberEntry.m_bIsReady ? 1 : 0;
+			break;
+		}
+	}
+
 	// GeneralsX @feature Android port 01/01/2027 The realtime channel is the room, so it follows
 	// the room: a join names the channel, and the only way onto another one is through a lobby
 	// list, which has already left this one. JoinRoomChannel does nothing when this channel is
